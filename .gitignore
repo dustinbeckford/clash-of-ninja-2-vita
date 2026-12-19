@@ -1,0 +1,14 @@
+# Made from the player's own disc: never publish any of it
+/game/
+/build/
+*.vpk
+*.iso
+*.gcm
+*.ciso
+*.dol
+symbols.txt
+
+/deps/
+/build.ninja
+/.ninja_*
+__pycache__/
