@@ -798,3 +798,15 @@ void debug_dump_fifo() {
             gx::g_state.cp[0x70 + (g_pending.empty() ? 0 : g_pending[0] & 7)], gx::g_state.cp[0x80 + (g_pending.empty() ? 0 : g_pending[0] & 7)],
             gx::g_state.cp[0x90 + (g_pending.empty() ? 0 : g_pending[0] & 7)]);
 }
+
+// For a freeze report that must not wait on a lock: the command-stream hand-off's state,
+// read without g_fe_mutex (a torn value is fine there).
+namespace gx { uint32_t frames_taken(); }
+int gx_fe_debug_state(char* out, int cap) {
+    return snprintf(out, cap,
+                    "gx: threaded %d, handed %llu done %llu queued %u bytes in %u chunks, front end busy %d asleep %d, "
+                    "guest waiting %d, frame ends pending %u, frames taken by the renderer %u\n",
+                    (int)gx::g_fe_threaded, (unsigned long long)g_fe_handed, (unsigned long long)g_fe_done,
+                    (unsigned)g_fe_bytes, (unsigned)g_fe_queue.size(), (int)g_fe_busy, (int)g_fe_sleeping,
+                    (int)g_guest_waiting, (unsigned)g_frame_ends.size(), (unsigned)gx::frames_taken());
+}

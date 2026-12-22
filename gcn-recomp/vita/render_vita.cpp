@@ -7,8 +7,12 @@
 #include "render_vita.h"
 #include "shadergen_vita.h"
 #include "runtime.h"
+#include "ipl_font.h"
 #include <vitaGL.h>
+#include <vitashark.h>
 #include <algorithm>
+#include <cctype>
+#include <vector>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -39,12 +43,21 @@ struct Program {
 static std::unordered_map<VitaKey, Program, VitaKeyHash> g_programs;
 static GLuint g_vs[9][2];
 
+// The compiler's own words, which vitaGL is built without keeping.
+static void compiler_message(const char* msg, shark_log_level level, int line) {
+    if (level != SHARK_LOG_INFO) fprintf(stderr, "[vita-gx] line %d: %s\n", line, msg);
+}
+
 static GLuint compile(GLenum type, const std::string& src) {
-    GLuint s = glCreateShader(type);
+    // The plain types mean GLSL to vitaGL, which puts off translating it until the program
+    // is linked and reports it compiled meanwhile. These say the source is already Cg.
+    GLuint s = glCreateShader(type == GL_VERTEX_SHADER ? GL_CG_VERTEX_SHADER_EXT : GL_CG_FRAGMENT_SHADER_EXT);
     const char* p = src.c_str();
     const GLint n = (GLint)src.size();
     glShaderSource(s, 1, &p, &n);
+    fprintf(stderr, "[vita-gx] compile begin type=%s bytes=%u\n", type == GL_VERTEX_SHADER ? "vs" : "fs", (unsigned)src.size()); fflush(stderr);
     glCompileShader(s);
+    fprintf(stderr, "[vita-gx] compile end type=%s id=%u\n", type == GL_VERTEX_SHADER ? "vs" : "fs", s); fflush(stderr);
     GLint ok = 0;
     glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
     if (!ok) {
@@ -71,7 +84,9 @@ static GLuint link(GLuint vs, GLuint fs, uint32_t ntex) {
         snprintf(n, sizeof n, "a_tex%u", i);
         glBindAttribLocation(p, 3 + i, n);
     }
+    fprintf(stderr, "[vita-gx] link begin vs=%u fs=%u ntex=%u\n", vs, fs, ntex); fflush(stderr);
     glLinkProgram(p);
+    fprintf(stderr, "[vita-gx] link end program=%u\n", p); fflush(stderr);
     GLint ok = 0;
     glGetProgramiv(p, GL_LINK_STATUS, &ok);
     if (!ok) { fprintf(stderr, "[vita-gx] a program failed to link\n"); glDeleteProgram(p); return 0; }
@@ -112,8 +127,16 @@ static const Program& get_program(const VitaKey& k) {
 // ---- the EFB and full-screen passes ----
 static GLuint g_efb_fbo, g_efb_color, g_efb_depth, g_copy_fbo, g_quad_vbo;
 static GLuint g_copy_prog, g_blit_prog;
+static GLuint g_white, g_status_tex;
 static GLint g_copy_rect, g_copy_mode, g_blit_rect;
 static GLuint g_vbo[3], g_ebo[3];
+static constexpr uint32_t STATUS_W = 480, STATUS_H = 272;
+static constexpr uint32_t HUD_W = 640, HUD_H = 64;
+static std::vector<uint32_t> g_status_pixels(STATUS_W * STATUS_H);
+static std::vector<uint32_t> g_hud_pixels(HUD_W * HUD_H);
+static GLuint g_hud_tex;
+static uint32_t g_status_frame;
+static std::vector<uint32_t> g_rebased_indices;
 static int g_ring;
 
 static const char* kQuadVS =
@@ -155,6 +178,19 @@ static void copy_mode(uint32_t format, float m[24]) {
 }
 
 void render_vita_init() {
+    shark_install_log_cb(compiler_message);
+    static const uint32_t white[64] = {
+#define W8 ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u
+        W8, W8, W8, W8, W8, W8, W8, W8};
+#undef W8
+    glGenTextures(1, &g_white);
+    glBindTexture(GL_TEXTURE_2D, g_white);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+    // This fallback has one mip level; the default mipmapped min filter makes it incomplete.
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glGenTextures(1, &g_efb_color);
     glBindTexture(GL_TEXTURE_2D, g_efb_color);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, EFB_W, EFB_H, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
@@ -190,6 +226,20 @@ void render_vita_init() {
     g_copy_rect = glGetUniformLocation(g_copy_prog, "u_rect");
     g_copy_mode = glGetUniformLocation(g_copy_prog, "u_mode");
     g_blit_rect = glGetUniformLocation(g_blit_prog, "u_rect");
+    glGenTextures(1, &g_status_tex);
+    glBindTexture(GL_TEXTURE_2D, g_status_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, STATUS_W, STATUS_H, 0, GL_RGBA, GL_UNSIGNED_BYTE, g_status_pixels.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glGenTextures(1, &g_hud_tex);
+    glBindTexture(GL_TEXTURE_2D, g_hud_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, HUD_W, HUD_H, 0, GL_RGBA, GL_UNSIGNED_BYTE, g_hud_pixels.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 }
 
 static void draw_quad() {
@@ -276,7 +326,7 @@ static GLuint g_bound_samp[16];
 static void bind_tex(int unit, uint32_t id, const GlTex* t, GLuint sampler) {
     if (g_bound_valid && g_bound_tex[unit] == id && g_bound_samp[unit] == sampler) return;
     glActiveTexture(GL_TEXTURE0 + unit);
-    glBindTexture(GL_TEXTURE_2D, t ? t->tex : 0);
+    glBindTexture(GL_TEXTURE_2D, t ? t->tex : g_white);
     glBindSampler(unit, sampler);
     g_bound_tex[unit] = id;
     g_bound_samp[unit] = sampler;
@@ -517,9 +567,125 @@ static void present(const EfbCopyCmd& c) {
     glViewport(0, 0, EFB_W, EFB_H);
 }
 
+static uint32_t status_color(uint8_t r, uint8_t g, uint8_t b) {
+    return (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16) | 0xFF000000u;
+}
+
+static void status_rect(int x, int y, int w, int h, uint32_t color) {
+    const int x0 = std::max(0, x), y0 = std::max(0, y);
+    const int x1 = std::min((int)STATUS_W, x + w), y1 = std::min((int)STATUS_H, y + h);
+    for (int py = y0; py < y1; py++)
+        std::fill(g_status_pixels.begin() + (size_t)py * STATUS_W + x0,
+                  g_status_pixels.begin() + (size_t)py * STATUS_W + x1, color);
+}
+
+static void status_text(int x, int y, const char* text, uint32_t color, int scale = 1) {
+    for (; *text; text++, x += 9 * scale) {
+        const unsigned char c = (unsigned char)std::toupper((unsigned char)*text);
+        const uint8_t* rows = ipl_font_glyph_8x8(c);
+        for (int gy = 0; gy < 8; gy++) for (int gx = 0; gx < 8; gx++) {
+            // Vita's status texture path presents each glyph row with bit zero at
+            // the left edge, so walk the font row in the opposite bit direction.
+            if (!(rows[gy] & (0x01 << gx))) continue;
+            status_rect(x + gx * scale, y + gy * scale, scale, scale, color);
+        }
+    }
+}
+
+static void hud_rect(int x, int y, int w, int h, uint32_t color) {
+    const int x0 = std::max(0, x), y0 = std::max(0, y);
+    const int x1 = std::min((int)HUD_W, x + w), y1 = std::min((int)HUD_H, y + h);
+    for (int py = y0; py < y1; py++)
+        std::fill(g_hud_pixels.begin() + (size_t)py * HUD_W + x0,
+                  g_hud_pixels.begin() + (size_t)py * HUD_W + x1, color);
+}
+
+static void hud_text(int x, int y, const char* text, uint32_t color, int scale = 2) {
+    for (; *text; text++, x += 9 * scale) {
+        const uint8_t* rows = ipl_font_glyph_8x8((unsigned char)std::toupper((unsigned char)*text));
+        for (int gy = 0; gy < 8; gy++) for (int gx = 0; gx < 8; gx++)
+            if (rows[gy] & (0x01 << gx)) hud_rect(x + gx * scale, y + gy * scale, scale, scale, color);
+    }
+}
+
+void render_vita_show_hud(uint32_t presented, uint32_t batches) {
+    std::fill(g_hud_pixels.begin(), g_hud_pixels.end(), status_color(8, 14, 31));
+    hud_rect(0, 0, HUD_W, 4, status_color(35, 184, 211));
+    char line[64];
+    snprintf(line, sizeof line, "FRAME %06u  BATCH %06u", presented, batches);
+    hud_text(12, 7, line, status_color(245, 248, 255));
+    hud_text(12, 38, "EXIT IF NUMBERS FREEZE", status_color(255, 198, 74));
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(10, SCREEN_H - (int)HUD_H - 10, HUD_W, HUD_H);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, g_hud_tex);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, HUD_W, HUD_H, GL_RGBA, GL_UNSIGNED_BYTE, g_hud_pixels.data());
+    glBindSampler(0, 0);
+    plain_state();
+    glUseProgram(g_blit_prog);
+    const float rect[4] = {0.0f, 1.0f, 1.0f, 0.0f};
+    glUniform4fv(g_blit_rect, 1, rect);
+    draw_quad();
+    g_bound_valid = false;
+}
+
+void render_vita_show_status(const char* phase, uint32_t progress, uint32_t shaders, uint32_t batches, uint32_t seconds) {
+    static unsigned traced_status;
+    const bool trace_status = traced_status < 5;
+    if (trace_status) { fprintf(stderr, "[vita-trace] status render begin phase=%s batches=%u\n", phase ? phase : "(null)", batches); fflush(stderr); }
+    progress = std::min(progress, 100u);
+    std::fill(g_status_pixels.begin(), g_status_pixels.end(), status_color(8, 14, 31));
+    status_rect(0, 0, STATUS_W, 5, status_color(35, 184, 211));
+    status_text(22, 26, "NARUTO: CLASH OF NINJA 2", status_color(245, 248, 255), 2);
+    status_text(24, 62, "PS VITA RECOMPILATION", status_color(93, 190, 211));
+    status_rect(24, 91, 432, 1, status_color(44, 65, 91));
+    status_text(24, 112, phase ? phase : "STARTING", status_color(255, 198, 74), 2);
+    char line[64];
+    snprintf(line, sizeof line, "SHADERS %u   BATCHES %u", shaders, batches);
+    status_text(24, 148, line, status_color(213, 224, 239));
+    snprintf(line, sizeof line, "ELAPSED %u SEC", seconds);
+    status_text(24, 166, line, status_color(155, 174, 201));
+    status_rect(24, 204, 432, 14, status_color(38, 55, 78));
+    status_rect(27, 207, (int)(426 * progress / 100), 8, status_color(36, 192, 169));
+    if (progress < 100) {
+        const int x = 27 + (int)(426 * progress / 100) + (int)((g_status_frame++ * 7) % 28);
+        status_rect(std::min(x, 450), 207, 6, 8, status_color(126, 232, 214));
+    }
+    snprintf(line, sizeof line, "%u%%  SHADERS COMPILE AS NEEDED", progress);
+    status_text(24, 232, line, status_color(155, 174, 201));
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, SCREEN_W, SCREEN_H);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, g_status_tex);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, STATUS_W, STATUS_H, GL_RGBA, GL_UNSIGNED_BYTE, g_status_pixels.data());
+    glBindSampler(0, 0);
+    plain_state();
+    glUseProgram(g_blit_prog);
+    const float rect[4] = {0.0f, 1.0f, 1.0f, 0.0f};
+    glUniform4fv(g_blit_rect, 1, rect);
+    draw_quad();
+    g_bound_valid = false;
+    if (trace_status) { fprintf(stderr, "[vita-trace] status swap begin\n"); fflush(stderr); }
+    vglSwapBuffers(GL_FALSE);
+    if (trace_status) { fprintf(stderr, "[vita-trace] status swap end\n"); fflush(stderr); }
+    traced_status++;
+}
+
+uint32_t render_vita_program_count() { return (uint32_t)g_programs.size(); }
+
 bool render_vita_execute(Batch& b) {
+    static unsigned traced_batches;
+    const unsigned batch_number = traced_batches + 1;
+    const bool trace_batch = traced_batches < 24 || (batch_number % 60u) == 0 || (batch_number >= 290u && batch_number <= 310u);
+    if (trace_batch) { fprintf(stderr, "[vita-trace] renderer begin batch=%u cmds=%u textures=%u indices=%u\n", batch_number, (unsigned)b.cmds.size(), (unsigned)b.new_textures.size(), (unsigned)b.indices.size()); fflush(stderr); }
     drop_textures(b);
-    for (auto& t : b.new_textures) upload_texture(*t);
+    for (auto& t : b.new_textures) {
+        if (trace_batch) { fprintf(stderr, "[vita-trace] texture upload begin id=%u\n", t->id); fflush(stderr); }
+        upload_texture(*t);
+        if (trace_batch) { fprintf(stderr, "[vita-trace] texture upload end id=%u\n", t->id); fflush(stderr); }
+    }
     g_bound_valid = false;
     g_ring = (g_ring + 1) % 3;
     if (!b.packed.empty()) {
@@ -527,36 +693,76 @@ bool render_vita_execute(Batch& b) {
         glBufferData(GL_ARRAY_BUFFER, b.packed.size(), b.packed.data(), GL_STREAM_DRAW);
     }
     if (!b.indices.empty()) {
+        // vitaGL's BaseVertex path folds the signed base into SceGxmIndexFormat.
+        // Rebase the indices here instead, so the Vita sees only ordinary U32 indices.
+        g_rebased_indices = b.indices;
+        for (const Cmd& c : b.cmds) {
+            if (c.type != CmdType::Draw) continue;
+            if ((uint64_t)c.first + c.count > g_rebased_indices.size())
+                fatal("draw index range exceeds the batch index buffer");
+            for (uint32_t i = c.first; i < c.first + c.count; i++) {
+                const int64_t index = (int64_t)g_rebased_indices[i] + c.base_vertex;
+                if (index < 0 || index > UINT32_MAX) fatal("rebased draw index is out of range");
+                g_rebased_indices[i] = (uint32_t)index;
+            }
+        }
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_ebo[g_ring]);
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, b.indices.size() * 4, b.indices.data(), GL_STREAM_DRAW);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, g_rebased_indices.size() * 4, g_rebased_indices.data(), GL_STREAM_DRAW);
     }
     glBindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
     glViewport(0, 0, EFB_W, EFB_H);
     uint32_t state = ~0u, ntex = ~0u;
     int prim = -1;
     bool visible = false, presented = false;
+    unsigned cmd_index = 0;
+    static unsigned traced_commands;
     for (const Cmd& c : b.cmds) {
+        const bool trace_cmd = traced_commands < 160 || (trace_batch && cmd_index < 80);
+        if (trace_cmd) { fprintf(stderr, "[vita-trace] cmd begin index=%u type=%u\n", cmd_index, (unsigned)c.type); fflush(stderr); }
         if (c.type == CmdType::Draw) {
             if (c.state != state || c.prim != prim) {
+                if (trace_cmd) { fprintf(stderr, "[vita-trace] apply state begin state=%u\n", c.state); fflush(stderr); }
                 visible = apply_state(b.states[c.state], c.prim);
+                if (trace_cmd) { fprintf(stderr, "[vita-trace] apply state end visible=%u\n", visible ? 1u : 0u); fflush(stderr); }
                 state = c.state;
                 prim = c.prim;
             }
-            if (!visible || !c.count) continue;
+            if (!visible || !c.count) { if (trace_cmd) fprintf(stderr, "[vita-trace] cmd skipped visible=%u count=%u\n", visible ? 1u : 0u, c.count); cmd_index++; if (trace_cmd) traced_commands++; continue; }
             const uint32_t n = draw_ntex(b.states[c.state]);
             if (n != ntex) { bind_vertices(n); ntex = n; }
             static const GLenum mode[3] = {GL_TRIANGLES, GL_LINES, GL_POINTS};
-            glDrawElementsBaseVertex(mode[c.prim], c.count, GL_UNSIGNED_INT, (const void*)(uintptr_t)(c.first * 4), c.base_vertex);
+            static unsigned traced_draws;
+            const bool trace = traced_draws < 12;
+            if (trace) { fprintf(stderr, "[vita-gx] draw begin state=%u prim=%u count=%u base=%d ntex=%u\n", c.state, c.prim, c.count, c.base_vertex, n); fflush(stderr); }
+            glDrawElements(mode[c.prim], c.count, GL_UNSIGNED_INT, (const void*)(uintptr_t)(c.first * 4));
+            if (trace) { fprintf(stderr, "[vita-gx] draw end\n"); fflush(stderr); }
+            traced_draws++;
             g_stats.draws++;
+            if (trace_cmd) { fprintf(stderr, "[vita-trace] cmd end draw\n"); fflush(stderr); traced_commands++; }
+            cmd_index++;
             continue;
         }
         // What reaches the display is the copy to the XFB, taken before its clear.
         if (c.type == CmdType::EfbCopy) {
-            if (c.copy.to_xfb && c.copy.completes_frame) { present(c.copy); presented = true; }
+            if (trace_cmd) { fprintf(stderr, "[vita-trace] efb copy begin xfb=%u size=%ux%u\n", c.copy.to_xfb ? 1u : 0u, c.copy.dst_w, c.copy.dst_h); fflush(stderr); }
             do_efb_copy(c.copy);
+            if (trace_cmd) { fprintf(stderr, "[vita-trace] efb copy end\n"); fflush(stderr); }
+        } else if (c.type == CmdType::Present) {
+            if (trace_cmd) { fprintf(stderr, "[vita-trace] present begin xfb=%u complete=%u size=%ux%u\n", c.copy.to_xfb ? 1u : 0u, c.copy.completes_frame ? 1u : 0u, c.copy.dst_w, c.copy.dst_h); fflush(stderr); }
+            // The paired EFB copy follows this command and may clear the source, so
+            // capture the display image here, before that copy is executed.
+            if (c.copy.to_xfb && c.copy.completes_frame) {
+                present(c.copy);
+                presented = true;
+            }
+            if (trace_cmd) { fprintf(stderr, "[vita-trace] present end completed=%u\n", presented ? 1u : 0u); fflush(stderr); }
         }
         state = ntex = ~0u;
+        if (trace_cmd) { fprintf(stderr, "[vita-trace] cmd end\n"); fflush(stderr); traced_commands++; }
+        cmd_index++;
     }
+    if (trace_batch) { fprintf(stderr, "[vita-trace] renderer end batch=%u presented=%u\n", batch_number, presented ? 1u : 0u); fflush(stderr); }
+    traced_batches++;
     return presented;
 }
 

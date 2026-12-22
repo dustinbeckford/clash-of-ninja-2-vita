@@ -55,10 +55,17 @@ def main():
             with tarfile.open(f) as t:
                 t.extractall(ROOT / 'deps' / d, filter='data')
 
+    # The recompiler's tables, copied from yours, with the port's own patches after them.
+    port_tables = ROOT / 'game/recomp'
+    shutil.rmtree(port_tables, ignore_errors=True)
+    shutil.copytree(tables, port_tables)
+    with open(port_tables / 'patches.txt', 'a', encoding='utf-8', newline='\n') as f:
+        f.write('\n' + (ROOT / 'patches/vita.txt').read_text(encoding='utf-8'))
+
     gen = ROOT / 'game/gen'
     gen.mkdir(parents=True, exist_ok=True)
     print('translating the game\'s code')
-    run(sys.executable, 'gcn-recomp/recomp/recomp.py', dol, symbols, gen, tables)
+    run(sys.executable, 'gcn-recomp/recomp/recomp.py', dol, symbols, gen, port_tables)
     run(sys.executable, 'optimize_gen.py', 'game/gen', 'game/genopt')
     run(sys.executable, 'gen_ninja.py')
     run(ninja, '-j', a.j, 'ClashOfNinja2.vpk')

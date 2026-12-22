@@ -10,8 +10,11 @@
 #include "runtime.h"
 #include "hw/pad.h"
 #include <cstdio>
+#include <malloc.h>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
+#include <atomic>
 #include <string>
 #include <vitaGL.h>
 #include <psp2/appmgr.h>
@@ -19,21 +22,29 @@
 #include <psp2/ctrl.h>
 #include <psp2/message_dialog.h>
 #include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/cpu.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/power.h>
 
 #define DATA "ux0:data/clashofninja2"
 
+static std::atomic<uint32_t> g_front_stage{0};
+static std::atomic<uint32_t> g_front_loops{0};
+static std::atomic<uint32_t> g_front_batches{0};
+static std::atomic<uint32_t> g_front_frames{0};
+
 // The heap holds the ARAM, the decoded textures' copies and the draw queues; the rest of
 // the process's memory is vitaGL's.
 extern "C" {
-int _newlib_heap_size_user = 128 * 1024 * 1024;
+int _newlib_heap_size_user = 192 * 1024 * 1024;   // a fight frame in flight is tens of MB (xf.cpp)
 unsigned int sceUserMainThreadStackSize = 1024 * 1024;
 }
 
 uint32_t boot_load(const char* iso_path);
+void debug_sample_threads();
 void audio_render(int16_t* out, int frames);
 void audio_ring_stats(int* underruns, int* min_fill_ms);
+extern std::atomic<uint32_t> g_vi_retrace_count;
 
 static int audio_thread(SceSize, void*) {
     constexpr int kFrames = 512;
@@ -81,6 +92,68 @@ static void read_pad() {
     pad_set_state(0, p);
 }
 
+static void vita_thread_affinity(ThreadRole role, long tid) {
+    // Core 0 the game, core 1 the command stream (and the host clock's ticker), core 2 this
+    // thread with the GPU and the vertex transforms (and the audio mixer and the watchdog,
+    // which barely run).
+    // The vertex transforms go on the GPU thread's core: in a fight that thread waits on
+    // the stages before it most of the time, and the command stream had core 1 to share.
+    const int mask = role == ThreadRole::GuestMain ? SCE_KERNEL_CPU_MASK_USER_0
+                     : role == ThreadRole::RenderMain || role == ThreadRole::RenderWorker ? SCE_KERNEL_CPU_MASK_USER_2
+                                                                                         : SCE_KERNEL_CPU_MASK_USER_1;
+    const int rc = sceKernelChangeThreadCpuAffinityMask((SceUID)tid, mask);
+    fprintf(stderr, "[vita] affinity role=%u tid=%ld mask=%05X result=%d\n", (unsigned)role, tid, mask, rc);
+}
+
+static const char* frontend_stage_name(uint32_t stage) {
+    static const char* names[] = {"starting", "read-pad", "take-batch", "status-ui", "render-batch",
+                                  "swap-buffers", "power-tick", "report"};
+    return stage < sizeof(names) / sizeof(names[0]) ? names[stage] : "unknown";
+}
+
+void plat_thread_note(long tid, const char* name);
+uint64_t vita_lock_stall_ms();
+void vita_freeze_report(const char* path, const char* why);
+
+static int frontend_watchdog_thread(SceSize, void*) {
+    uint32_t last_frames = 0;
+    uint64_t last_advance_us = 0, last_report_ms = 0;
+    bool sampled_stall = false;
+    for (;;) {
+        sceKernelDelayThread(2000000);
+        const uint32_t frames = g_front_frames.load(std::memory_order_relaxed);
+        const uint64_t now_us = sceKernelGetProcessTimeWide() / 1000;   // milliseconds, despite the name
+        // A stopped game, or a thread stuck holding the stdio or malloc lock: say who waits
+        // on what, in a file written without either lock, and skip this round's print,
+        // which would only wait on the stuck lock too.
+        const uint64_t lock_ms = vita_lock_stall_ms();
+        // Never a frame at all counts too, once boot has had a minute and a half.
+        const bool frozen = frames == last_frames && (last_advance_us ? now_us - last_advance_us >= 6000 : now_us >= 90000);
+        if ((frozen || lock_ms >= 3000) && now_us - last_report_ms >= 10000) {
+            vita_freeze_report(DATA "/freeze.txt", lock_ms >= 3000 ? "a lock held over 3 s" : "no new frame for 6 s");
+            last_report_ms = now_us;
+        }
+        if (lock_ms >= 1000) continue;
+        if (frames != last_frames) {
+            last_frames = frames;
+            last_advance_us = now_us;
+            sampled_stall = false;
+        } else if (!sampled_stall && last_advance_us && now_us - last_advance_us >= 8000) {
+            fprintf(stderr, "[watchdog] no presented frame for 8s; sampling guest stacks\n");
+            debug_sample_threads();
+            sampled_stall = true;
+        }
+        const uint32_t stage = g_front_stage.load(std::memory_order_relaxed);
+        fprintf(stderr, "[watchdog] stage=%s loops=%u batches=%u frames=%u vi=%u gt=%.3fs qphase=%u qpolls=%u\n", frontend_stage_name(stage),
+                g_front_loops.load(std::memory_order_relaxed), g_front_batches.load(std::memory_order_relaxed),
+                g_front_frames.load(std::memory_order_relaxed), g_vi_retrace_count.load(std::memory_order_relaxed),
+                (double)now_ticks() / TB_FREQ, gx::take_batch_debug_phase(), gx::take_batch_debug_polls());
+        fflush(stderr);
+    }
+}
+
+int vita_thread_load(char* out, int cap);
+
 static void report(uint32_t presented) {
     static uint64_t last_ns, last_ticks;
     static uint32_t last_presented;
@@ -92,10 +165,14 @@ static void report(uint32_t presented) {
     const uint32_t n = presented - last_presented;
     int under = 0, fill = 0;
     audio_ring_stats(&under, &fill);
-    fprintf(stderr, "[speed] %5.0fs  %.1f fps  game time %.0f%%  draws/frame %u  copies/frame %.1f  textures %u  shaders %u (%.0f ms)  sound gaps %d  free RAM %u MB VRAM %u MB\n",
+    const struct mallinfo heap = mallinfo();
+    fprintf(stderr, "[speed] %5.0fs  %.1f fps  game time %.0f%%  draws/frame %u  copies/frame %.1f  textures %u  shaders %u (%.0f ms)  sound gaps %d  heap %u MB in use of %u  free RAM %u MB VRAM %u MB\n",
             now / 1e9, n / secs, (double)(ticks - last_ticks) / TB_FREQ / secs * 100.0, n ? s.draws / n : 0,
             n ? (double)s.copies / n : 0.0, s.textures, s.programs, s.compile_ms, under,
+            (unsigned)(heap.uordblks >> 20), (unsigned)(heap.arena >> 20),
             (unsigned)(vglMemFree(VGL_MEM_RAM) >> 20), (unsigned)(vglMemFree(VGL_MEM_VRAM) >> 20));
+    static char load[512];
+    if (vita_thread_load(load, sizeof load) > 0) fprintf(stderr, "[load]%s\n", load);
     fflush(stderr);
     last_ns = now;
     last_ticks = ticks;
@@ -171,10 +248,20 @@ int main() {
     // Three cores: the game, the command stream with the geometry, and this thread with
     // the GPU. A second geometry helper would only take a core from one of those.
     setenv("GCN_XF_THREADS", "1", 1);
+    // The command stream and the vertex transforms run on their own threads, off the game's
+    // core. (They were inline here while libstdc++ took the program for single-threaded and
+    // std::thread refused to start; see gen_ninja.py.)
+    // VI, SI and audio deadlines must keep moving while guest threads sleep. DuskOnVita
+    // uses host-paced frame timing for this reason; instruction-count time can stop with
+    // the guest scheduler and leave its retrace waiters asleep forever.
+    setenv("GCN_CLOCK", "host", 1);
+    setenv("GCN_CLOCKLOG", "1", 1);
+    setenv("GCN_STALLS", "1", 1);   // what the guest thread waits on, every 60 frames
 
     g_save_dir = DATA "/saves";
     mem_init();
     timing_init();
+    fprintf(stderr, "[vita] memory ready\n");
 
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
     vglSetShaderCachePath(DATA "/shaders");
@@ -182,23 +269,103 @@ int main() {
     vglWaitVblankStart(GL_TRUE);
     // What vitaGL leaves alone: the threads' stacks, up to a megabyte each, come from it.
     vglInitExtended(0, 960, 544, 24 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE);
+    fprintf(stderr, "[vita] screen ready\n");
     gx::render_vita_init();
     fprintf(stderr, "[vita] graphics ready\n");
+    plat_set_thread_role_listener(vita_thread_affinity);
+    plat_thread_role(ThreadRole::RenderMain, "vita-render");
+    uint64_t status_start = host_ns();
+    gx::render_vita_show_status("LOADING GAME DISC", 18, 0, 0, 0);
 
     const uint32_t entry = boot_load(find_disc().c_str());
+    gx::render_vita_show_status("STARTING GAME THREADS", 30, 0, 0, 0);
     threads_start_boot(entry);
-    const SceUID at = sceKernelCreateThread("audio", audio_thread, 0x10000100 - 20, 0x10000, 0, 0, nullptr);
-    if (at >= 0) sceKernelStartThread(at, 0, nullptr);
+    const SceUID render_thread_id = sceKernelGetThreadId();
+    const int render_priority_rc = sceKernelChangeThreadPriority(render_thread_id, 80);
+    fprintf(stderr, "[vita] render thread priority=80 result=%d\n", render_priority_rc);
+    const SceUID at = sceKernelCreateThread("audio", audio_thread, 96, 0x10000, 0, 0, nullptr);
+    if (at >= 0) {
+        plat_thread_note(at, "audio");
+        const int affinity_rc = sceKernelChangeThreadCpuAffinityMask(at, SCE_KERNEL_CPU_MASK_USER_2);
+        fprintf(stderr, "[vita] affinity audio mask=%05X result=%d\n", SCE_KERNEL_CPU_MASK_USER_2, affinity_rc);
+        sceKernelStartThread(at, 0, nullptr);
+    }
+    else fprintf(stderr, "[audio] thread create failed: %d\n", at);
+    // Keep the watchdog above the guest workers so it can still report if one
+    // of them hogs its CPU core or the frontend stalls waiting for a batch.
+    const SceUID wt = sceKernelCreateThread("front-watchdog", frontend_watchdog_thread, 64, 0x4000, 0, 0, nullptr);
+    if (wt >= 0) {
+        plat_thread_note(wt, "watchdog");
+        const int affinity_rc = sceKernelChangeThreadCpuAffinityMask(wt, SCE_KERNEL_CPU_MASK_USER_2);
+        fprintf(stderr, "[vita] affinity watchdog mask=%05X result=%d\n", SCE_KERNEL_CPU_MASK_USER_2, affinity_rc);
+        sceKernelStartThread(wt, 0, nullptr);
+    }
+    else fprintf(stderr, "[watchdog] thread create failed: %d\n", wt);
     fprintf(stderr, "[vita] the game is running\n");
 
+    uint32_t batches = 0;
+    uint64_t last_status = 0;
+    uint32_t loop_iterations = 0;
     for (uint32_t presented = 0;;) {
+        const bool trace_loop = (++loop_iterations % 250u) == 0;
+        g_front_loops.store(loop_iterations, std::memory_order_relaxed);
+        g_front_stage.store(1, std::memory_order_relaxed);
+        if (trace_loop) { fprintf(stderr, "[vita-trace] loop %u begin frames=%u batches=%u\n", loop_iterations, presented, batches); fflush(stderr); }
         read_pad();
-        if (auto b = gx::take_batch(8))
-            if (gx::render_vita_execute(*b)) {
-                vglSwapBuffers(GL_FALSE);
-                presented++;
+        g_front_stage.store(2, std::memory_order_relaxed);
+        if (trace_loop) { fprintf(stderr, "[vita-trace] loop %u pad done\n", loop_iterations); fflush(stderr); }
+        auto b = gx::take_batch(8);
+        g_front_stage.store(6, std::memory_order_relaxed);
+        if (b) {
+            batches++;
+            g_front_batches.store(batches, std::memory_order_relaxed);
+            const bool trace_batch = (!presented && batches <= 24) || (batches % 60u) == 0 || (batches >= 290u && batches <= 310u);
+            if (trace_batch) { fprintf(stderr, "[vita-trace] batch %u begin cmds=%u\n", batches, (unsigned)b->cmds.size()); fflush(stderr); }
+            if (!presented) {
+                g_front_stage.store(3, std::memory_order_relaxed);
+                const uint32_t shaders = gx::render_vita_program_count();
+                const uint32_t percent = std::min(90u, 38u + std::min(shaders, 13u) * 4u);
+                if (trace_batch) { fprintf(stderr, "[vita-trace] status begin batch=%u\n", batches); fflush(stderr); }
+                gx::render_vita_show_status(shaders ? "BUILDING FIRST FRAME" : "SHADERS COMPILE ON DEMAND",
+                                            percent, shaders, batches, (uint32_t)((host_ns() - status_start) / 1000000000ull));
+                if (trace_batch) { fprintf(stderr, "[vita-trace] status end batch=%u\n", batches); fflush(stderr); }
+                last_status = host_ns();
             }
+            static int told;
+            if (told < 3) { told++; fprintf(stderr, "[vita] drawing batch %d: %u commands\n", told, (unsigned)b->cmds.size()); }
+            if (trace_batch) { fprintf(stderr, "[vita-trace] execute begin batch=%u\n", batches); fflush(stderr); }
+            g_front_stage.store(4, std::memory_order_relaxed);
+            const bool batch_presented = gx::render_vita_execute(*b);
+            g_front_stage.store(6, std::memory_order_relaxed);
+            if (trace_batch) { fprintf(stderr, "[vita-trace] execute end batch=%u presented=%u\n", batches, batch_presented ? 1u : 0u); fflush(stderr); }
+            if (batch_presented) {
+                g_front_stage.store(5, std::memory_order_relaxed);
+                gx::render_vita_show_hud(presented + 1, batches);
+                const bool trace_swap = trace_batch || presented < 3 || ((presented + 1) % 60u) == 0;
+                if (trace_swap) { fprintf(stderr, "[vita-trace] swap begin frame=%u\n", presented + 1); fflush(stderr); }
+                vglSwapBuffers(GL_FALSE);
+                if (trace_swap) { fprintf(stderr, "[vita-trace] swap end frame=%u\n", presented + 1); fflush(stderr); }
+                presented++;
+                g_front_frames.store(presented, std::memory_order_relaxed);
+                g_front_stage.store(6, std::memory_order_relaxed);
+            }
+        }
+        if (!presented && host_ns() - last_status >= 500000000ull) {
+            g_front_stage.store(3, std::memory_order_relaxed);
+            const uint32_t shaders = gx::render_vita_program_count();
+            const uint32_t percent = std::min(90u, 35u + std::min(shaders, 13u) * 4u);
+            if (batches < 24) { fprintf(stderr, "[vita-trace] idle status begin batches=%u\n", batches); fflush(stderr); }
+            gx::render_vita_show_status(shaders ? "BUILDING FIRST FRAME" : "WAITING FOR GAME",
+                                        percent, shaders, batches, (uint32_t)((host_ns() - status_start) / 1000000000ull));
+            if (batches < 24) { fprintf(stderr, "[vita-trace] idle status end batches=%u\n", batches); fflush(stderr); }
+            last_status = host_ns();
+        }
+        g_front_stage.store(6, std::memory_order_relaxed);
+        if (trace_loop) { fprintf(stderr, "[vita-trace] loop %u before power tick\n", loop_iterations); fflush(stderr); }
         sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
+        g_front_stage.store(7, std::memory_order_relaxed);
         report(presented);
+        g_front_stage.store(6, std::memory_order_relaxed);
+        if (trace_loop) { fprintf(stderr, "[vita-trace] loop %u end frames=%u batches=%u\n", loop_iterations, presented, batches); fflush(stderr); }
     }
 }

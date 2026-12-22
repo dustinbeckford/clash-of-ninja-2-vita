@@ -19,3 +19,5 @@
 // The Windows-1252 font the IPL holds at ROM 0x1FCF00, Yay0-compressed, or empty if it
 // could not be built.
 const std::vector<uint8_t>& ipl_font_western();
+// 8x8 public-domain ASCII glyph, or a blank glyph outside printable ASCII.
+const uint8_t* ipl_font_glyph_8x8(unsigned char c);

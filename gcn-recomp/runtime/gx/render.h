@@ -259,6 +259,8 @@ struct Batch {
 // Submission queue (guest thread -> render thread)
 void submit_batch(std::unique_ptr<Batch> b);
 std::unique_ptr<Batch> take_batch(int timeout_ms);
+uint32_t take_batch_debug_phase();
+uint32_t take_batch_debug_polls();
 
 // A game that turns its own camera after the viewer's head -- so that what the head looks
 // at is on the game's screen, where its targeting and its 2D overlays work -- says by how

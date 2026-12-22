@@ -29,8 +29,18 @@ static int g_field;
 
 static bool vi_progressive() { return (g_vi[0x02 >> 1] >> 2) & 1; }
 
+// When the next retrace is due. On the host clock an event runs when the guest next polls,
+// a little after it was due; timing each field from when its retrace ran added that delay to
+// every field, and on a slow host (the Vita, 40 ms late a field) VI ran at 17 Hz instead of
+// 60. Fields are timed from when they were due instead; one more than a field behind
+// starts over from now rather than firing a burst. The virtual clock runs events on time.
+static uint64_t g_retrace_due;
+
 static void vi_retrace() {
-    g_frame_start = now_ticks();
+    const uint64_t now = now_ticks();
+    g_frame_start = now;
+    if (!clock_is_virtual() && g_retrace_due && now >= g_retrace_due && now - g_retrace_due < field_ticks())
+        g_frame_start = g_retrace_due;
     g_field = vi_progressive() ? 0 : g_field ^ 1;
     g_vi_retrace_count++;
     // A mod's Gecko codes run once a frame, as they do on a console: on the first field,
@@ -44,7 +54,8 @@ static void vi_retrace() {
         if (hi & 0x1000) hi |= 0x8000;
     }
     vi_update_irq();
-    event_schedule(g_frame_start + field_ticks(), vi_retrace);
+    g_retrace_due = g_frame_start + field_ticks();
+    event_schedule(g_retrace_due, vi_retrace);
 }
 
 void vi_set_tv_mode(uint32_t mode) {

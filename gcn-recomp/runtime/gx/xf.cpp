@@ -45,6 +45,8 @@ size_t queue_depth();
 static std::mutex g_q_mutex;
 static std::condition_variable g_q_cv;
 static std::deque<std::unique_ptr<Batch>> g_queue;
+static std::atomic<uint32_t> g_take_phase{0};
+static std::atomic<uint32_t> g_take_polls{0};
 
 // A batch holds every vertex of a frame -- around 10 MB during a race -- so the queue
 // has to be a hard bound, not a hint. If the renderer is slower than the guest (a
@@ -79,14 +81,47 @@ static std::atomic<uint32_t> g_frames_taken{0};
 uint32_t frames_taken() { return g_frames_taken.load(std::memory_order_relaxed); }
 
 std::unique_ptr<Batch> take_batch(int timeout_ms) {
-    std::unique_lock<std::mutex> lk(g_q_mutex);
-    if (!g_q_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [] { return !g_queue.empty(); })) return nullptr;
-    auto b = std::move(g_queue.front());
-    g_queue.pop_front();
-    g_frames_taken.fetch_add(1, std::memory_order_relaxed);
-    g_q_cv.notify_all();
-    return b;
+#ifndef __vita__
+    // Elsewhere the wait is the plain one: a millisecond's sleep is some 15 ms on Windows.
+    {
+        std::unique_lock<std::mutex> lk(g_q_mutex);
+        if (!g_q_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [] { return !g_queue.empty(); })) return nullptr;
+        auto b = std::move(g_queue.front());
+        g_queue.pop_front();
+        g_frames_taken.fetch_add(1, std::memory_order_relaxed);
+        g_q_cv.notify_all();
+        return b;
+    }
+#endif
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
+    for (;;) {
+        // A frontend may be blocked inside a platform condition-variable timed wait
+        // after the guest stops submitting batches. Poll the short queue mutex instead:
+        // if a producer briefly owns it, come back on the next millisecond.
+        g_take_phase.store(1, std::memory_order_relaxed);  // entering try-lock
+        g_take_polls.fetch_add(1, std::memory_order_relaxed);
+        std::unique_lock<std::mutex> lk(g_q_mutex, std::try_to_lock);
+        g_take_phase.store(lk.owns_lock() ? 2u : 3u, std::memory_order_relaxed);  // after try-lock; 3 means busy
+        if (lk.owns_lock() && !g_queue.empty()) {
+            auto b = std::move(g_queue.front());
+            g_queue.pop_front();
+            g_frames_taken.fetch_add(1, std::memory_order_relaxed);
+            lk.unlock();
+            g_q_cv.notify_all();
+            g_take_phase.store(0, std::memory_order_relaxed);
+            return b;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            g_take_phase.store(0, std::memory_order_relaxed);
+            return nullptr;
+        }
+        g_take_phase.store(4, std::memory_order_relaxed);  // sleeping between polls
+        plat_sleep_ns(1000000);
+    }
 }
+
+uint32_t take_batch_debug_phase() { return g_take_phase.load(std::memory_order_relaxed); }
+uint32_t take_batch_debug_polls() { return g_take_polls.load(std::memory_order_relaxed); }
 
 // The storage pool; see Batch in render.h. Bounded so that a frontend that lets batches
 // pile up somewhere does not keep that many frames' worth of capacity alive.
@@ -94,7 +129,15 @@ std::unique_ptr<Batch> take_batch(int timeout_ms) {
 // must still be there when they are.
 static std::mutex& pool_mutex() { static auto* m = new std::mutex; return *m; }
 static std::vector<Batch>& pool() { static auto* p = new std::vector<Batch>; return *p; }
+// A fight frame is some 100k vertices, and every pooled batch and Pending keeps the capacity
+// of the largest frame it held: on the Vita's 192 MB heap a dozen of them ran it out.
+#ifdef __vita__
+static constexpr size_t kMaxPooled = 3;
+static constexpr size_t kMaxPooledPending = 1;
+#else
 static constexpr size_t kMaxPooled = 12;
+static constexpr size_t kMaxPooledPending = 4;
+#endif
 
 Batch::~Batch() {
     if (pooled) return;
@@ -991,7 +1034,7 @@ static Pending& pending() {
 static void recycle_pending(std::unique_ptr<Pending> p) {
     p->clear();
     std::lock_guard<std::mutex> lk(g_pend_pool_mutex);
-    if (g_pend_pool.size() < 4) g_pend_pool.push_back(std::move(p));
+    if (g_pend_pool.size() < kMaxPooledPending) g_pend_pool.push_back(std::move(p));
 }
 
 // Where vertex `v` of a command goes in Batch::packed, and at what stride; null for a

@@ -284,3 +284,9 @@ const std::vector<uint8_t>& ipl_font_western() {
     static const std::vector<uint8_t> font = yay0(font_payload());
     return font;
 }
+
+const uint8_t* ipl_font_glyph_8x8(unsigned char c) {
+    static const uint8_t blank[8] = {};
+    if (c < 0x20 || c > 0x7E) return blank;
+    return kGlyphs[c - 0x20];
+}

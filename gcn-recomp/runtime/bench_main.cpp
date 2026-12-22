@@ -26,6 +26,9 @@
 #include <mutex>
 #include <string>
 
+// A development tool linked into the benchmark may look at each batch.
+void (*g_batch_hook)(const gx::Batch&) = nullptr;
+
 uint32_t boot_load(const char* iso_path);
 void debug_dump_threads();
 
@@ -119,6 +122,7 @@ int main(int argc, char** argv) {
         pad_set_state(0, p);
 
         if (auto b = gx::take_batch(5)) {
+            if (g_batch_hook) g_batch_hook(*b);
             verts += b->verts.size();
             draws += b->cmds.size();
         }

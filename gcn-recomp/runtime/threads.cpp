@@ -22,6 +22,9 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#ifdef __vita__
+#include <psp2/kernel/threadmgr.h>
+#endif
 
 
 enum BindKind { BIND_NONE, BIND_SAVED, BIND_EXC };
@@ -36,16 +39,41 @@ struct Binding {
     uint32_t srr0 = 0, sp = 0;
 };
 
+// What a host thread sleeps on while another one has the baton.
+#ifdef __vita__
+// The Vita's pthread library (pthread-embedded) builds a condition wait out of polled
+// kernel semaphores and event flags; the hand-off uses one kernel semaphore directly.
+struct BatonSignal {
+    SceUID sema = sceKernelCreateSema("baton", 0, 0, 1, nullptr);
+    void notify() { sceKernelSignalSema(sema, 1); }  // a count already at 1 stays at 1
+    template <class Ready> void wait(Ready ready) { while (!ready()) sceKernelWaitSema(sema, 1, nullptr); }
+};
+#else
+struct BatonSignal {
+    std::mutex m;
+    std::condition_variable cv;
+    void notify() { std::lock_guard<std::mutex> lk(m); cv.notify_all(); }
+    template <class Ready> void wait(Ready ready) { std::unique_lock<std::mutex> lk(m); cv.wait(lk, ready); }
+};
+#endif
+
 struct HostThread {
     CPU cpu;
     int id;
-    std::mutex m;
-    std::condition_variable cv;
-    bool run = false;
+    BatonSignal signal;
+    std::atomic<bool> run{false};
     Binding* resume = nullptr;   // set by whoever wakes us
     uint32_t start_ctx = 0;      // for fresh threads
-    bool retired = false;        // its guest thread is gone: exit when woken
+    std::atomic<bool> retired{false};  // its guest thread is gone: exit when woken
+    // Where the host thread is, for the watchdog: 0 made, 1 started, 2 waiting for the
+    // baton, 3 woken, 4 running guest code.
+    std::atomic<int> stage{0};
+    std::atomic<uint32_t> wakes{0};
 };
+
+// The first few hand-offs, for a host whose threads may not behave.
+static std::atomic<int> g_switch_traces{0};
+#define SWITCH_TRACE(...) do { if (g_switch_traces.fetch_add(1) < 40) { fprintf(stderr, "[switch-trace] " __VA_ARGS__); fflush(stderr); } } while (0)
 
 static thread_local HostThread* t_self;
 static std::unordered_map<uint32_t, Binding> g_bindings;
@@ -133,18 +161,21 @@ static void switch_report() {
 
 static void wake(HostThread* h, Binding* b) {
     if (g_switchlog) g_switch_t0 = std::chrono::steady_clock::now();
-    std::lock_guard<std::mutex> lk(h->m);
-    h->resume = b;
+    h->resume = b;     // published by the store to run
+    h->wakes++;
     h->run = true;
-    h->cv.notify_one();
+    h->signal.notify();
+    SWITCH_TRACE("wake host %d (stage %d) from host %d, resume %s\n", h->id, h->stage.load(), t_self ? t_self->id : -1, b ? "binding" : "fresh");
 }
 
 // Block the current host thread until someone hands us the baton. Returns the
 // binding we should resume at (or nullptr for a fresh start).
 static Binding* wait_for_baton(HostThread* self) {
-    std::unique_lock<std::mutex> lk(self->m);
-    self->cv.wait(lk, [&] { return self->run || g_quit.load() || self->retired; });
-    if (g_quit || self->retired) { lk.unlock(); plat_thread_exit(); }
+    self->stage = 2;
+    self->signal.wait([&] { return self->run || g_quit.load() || self->retired; });
+    self->stage = 3;
+    SWITCH_TRACE("host %d has the baton\n", self->id);
+    if (g_quit || self->retired) plat_thread_exit();
     return self->resume;
 }
 
@@ -159,11 +190,8 @@ static Binding* wait_for_baton(HostThread* self) {
 
 // Hand the baton to `target` (resuming at binding b) and block until we get it back.
 [[noreturn]] static void switch_to(HostThread* self, HostThread* target, Binding* b) {
-    {
-        std::lock_guard<std::mutex> lk(self->m);
-        self->run = false;
-        self->resume = nullptr;
-    }
+    self->resume = nullptr;
+    self->run = false;
     wake(target, b);
     Binding* mine = wait_for_baton(self);
     if (g_switchlog) {
@@ -197,14 +225,15 @@ static bool binding_stale(const Binding* b, uint32_t ctx) {
 static void retire(HostThread* h) {
     for (auto& kv : g_bindings)
         if (kv.second.h == h) kv.second.kind = BIND_NONE;
-    std::lock_guard<std::mutex> lk(h->m);
     h->retired = true;
-    h->cv.notify_one();
+    h->signal.notify();
 }
 
 static void* host_thread_main(void* arg) {
     HostThread* self = (HostThread*)arg;
     t_self = self;
+    self->stage = 1;
+    SWITCH_TRACE("host %d started\n", self->id);
     plat_thread_role(ThreadRole::GuestMain, "guest");
     Binding* b = wait_for_baton(self);
     if (b) fatal("fresh host thread %d asked to resume a binding", self->id);
@@ -213,6 +242,8 @@ static void* host_thread_main(void* arg) {
     context_to_cpu(c, self->start_ctx);
     mem_w16(self->start_ctx + CTX_STATE, mem_r16(self->start_ctx + CTX_STATE) & ~OS_CONTEXT_STATE_EXC);
     LOG(LOG_THREAD, "host thread %d starting guest context %08X at %08X", self->id, self->start_ctx, pc);
+    self->stage = 4;
+    SWITCH_TRACE("host %d runs guest context %08X at %08X\n", self->id, self->start_ctx, pc);
     call_indirect(c, pc);
     for (;;) call_indirect(c, c->lr);  // thread function returned: continue at LR (OSExitThread)
     return nullptr;
@@ -262,7 +293,9 @@ extern "C" void hle_OSLoadContext(CPU* c) {
     HostThread* h = new_host_thread();
     h->start_ctx = ctx;
     LOG(LOG_THREAD, "load fresh ctx %08X -> new host thread %d", ctx, h->id);
+    SWITCH_TRACE("host %d makes host %d for fresh context %08X\n", self->id, h->id, ctx);
     spawn(h);
+    SWITCH_TRACE("host %d spawned\n", h->id);
     switch_to(self, h, nullptr);
 }
 
@@ -344,10 +377,17 @@ static void ticker_main() {
     }
 }
 
+static void* ticker_thread_entry(void*) {
+    plat_thread_role(ThreadRole::GuestWorker, "guest-clock");
+    ticker_main();
+    return nullptr;
+}
+
 void threads_start_boot(uint32_t entry) {
     if (!clock_is_virtual()) {
-        static std::thread ticker(ticker_main);
-        ticker.detach();
+        if (!plat_thread_start(ticker_thread_entry, nullptr, 0x10000))
+            fatal("could not start host-clock event ticker");
+        fprintf(stderr, "[clock] host event ticker started\n");
     }
     HostThread* h = new_host_thread();
     // Fake a context-free start: run entry directly on a host thread.
@@ -415,7 +455,7 @@ void debug_guest_check(const char* where) {
 void threads_request_quit() {
     g_quit = true;
     irq_request();
-    for (auto* h : g_threads) { std::lock_guard<std::mutex> lk(h->m); h->cv.notify_all(); }
+    for (auto* h : g_threads) h->signal.notify();
 }
 
 // ---------------------------------------------------------------------------
@@ -424,6 +464,55 @@ void threads_request_quit() {
 const char* func_name(uint32_t addr);
 
 void debug_dump_fifo();
+// For a report that must not wait on any lock: g_threads may be growing meanwhile, so
+// this reads at most the count it saw first.
+int debug_host_snapshot(int* ids, int* stages, int* runs, unsigned* wakes, int max) {
+    const int n = (int)g_threads.size() < max ? (int)g_threads.size() : max;
+    HostThread* const* hs = g_threads.data();
+    for (int i = 0; i < n; i++) {
+        ids[i] = hs[i]->id;
+        stages[i] = hs[i]->stage.load();
+        runs[i] = hs[i]->run.load();
+        wakes[i] = hs[i]->wakes.load();
+    }
+    return n;
+}
+
+void debug_sample_threads() {
+    for (auto* h : g_threads) {
+        CPU* c = &h->cpu;
+        uint32_t sp = c->r[1];
+        fprintf(stderr, "[guest-sample] thread=%d stage=%d run=%d wakes=%u sp=%08X lr=%08X r13=%08X r30=%08X r31=%08X\n",
+                h->id, h->stage.load(), (int)h->run, h->wakes.load(), sp, c->lr, c->r[13], c->r[30], c->r[31]);
+        if (c->lr >= 0x801052F0u && c->lr <= 0x8010546Cu)
+            fprintf(stderr, "[guest-sample]   wait regs r3=%08X r4=%08X r12=%08X r26=%08X r27=%08X r28=%08X r29=%08X AICR=%08X SCNT=%08X time=%llu\n",
+                    c->r[3], c->r[4], c->r[12], c->r[26], c->r[27], c->r[28], c->r[29],
+                    ai_read32(0), ai_read32(8), (unsigned long long)now_ticks());
+        if (c->lr >= 0x801052F0u && c->lr <= 0x8010546Cu) {
+            for (uint32_t off = 29480; off >= 29440; off -= 4)
+                fprintf(stderr, "[guest-sample]   r13-%u = %08X\n", off, mem_r32(c->r[13] - off));
+        }
+        if (c->r[13] > 0x80000000u + 29896u && c->r[13] < 0x81800000u)
+            fprintf(stderr, "[guest-sample]   scheduler globals %08X=%08X %08X=%08X\n",
+                    c->r[13] - 29896u, mem_r32(c->r[13] - 29896u),
+                    c->r[13] - 29888u, mem_r32(c->r[13] - 29888u));
+        for (int d = 0; d < 16 && sp >= 0x80000000u && sp < 0x81800000u; d++) {
+            const uint32_t prev = mem_r32(sp);
+            if (prev < 0x80000000u || prev >= 0x81800000u || prev <= sp) break;
+            const uint32_t ret = mem_r32(prev + 4);
+            uint32_t start = 0;
+            const char* name = ret >= g_recomp_code_base && ret < g_recomp_code_end
+                                   ? func_containing(ret, &start) : "(SDK/native)";
+            if (start && ret >= start)
+                fprintf(stderr, "[guest-sample]   %08X %s+0x%X\n", ret, name, ret - start);
+            else
+                fprintf(stderr, "[guest-sample]   %08X %s\n", ret, name);
+            sp = prev;
+        }
+    }
+    fflush(stderr);
+}
+
 void debug_print_counts();
 void debug_dump_threads() {
     debug_dump_fifo();
@@ -443,7 +532,7 @@ void debug_dump_threads() {
 #endif
     for (auto* h : g_threads) {
         CPU* c = &h->cpu;
-        fprintf(stderr, "=== host thread %d (run=%d) lr=%08X msr=%08X ctr=%08X\n", h->id, h->run, c->lr, c->msr, c->ctr);
+        fprintf(stderr, "=== host thread %d (run=%d) lr=%08X msr=%08X ctr=%08X\n", h->id, (int)h->run, c->lr, c->msr, c->ctr);
         for (int i = 0; i < 32; i += 8)
             fprintf(stderr, "  r%-2d %08X %08X %08X %08X %08X %08X %08X %08X\n", i, c->r[i], c->r[i + 1], c->r[i + 2], c->r[i + 3],
                     c->r[i + 4], c->r[i + 5], c->r[i + 6], c->r[i + 7]);

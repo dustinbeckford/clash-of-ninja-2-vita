@@ -57,7 +57,16 @@ uint32_t ai_read32(uint32_t off) {
     switch (off) {
     case 0x00: return g_aicr;
     case 0x04: return g_aivr;
-    case 0x08: return sample_count();
+    case 0x08: {
+        const uint32_t count = sample_count();
+        static uint32_t trace_reads;
+        if (trace_reads < 24) {
+            ++trace_reads;
+            fprintf(stderr, "[ai-trace] read SCNT=%08X AICR=%08X time=%llu\n", count,
+                    (uint32_t)g_aicr.load(), (unsigned long long)now_ticks());
+        }
+        return count;
+    }
     case 0x0C: return g_aiit;
     }
     return 0;
@@ -75,6 +84,12 @@ void ai_write32(uint32_t off, uint32_t v) {
             g_aicr = nv;
             if (v & AICR_SCRESET) g_scnt_base = 0;
             g_scnt_tick = now_ticks();
+            static uint32_t trace_writes;
+            if (trace_writes < 24) {
+                ++trace_writes;
+                fprintf(stderr, "[ai-trace] write AICR=%08X old=%08X new=%08X SCNT=%08X time=%llu\n",
+                        v, old, nv, g_scnt_base, (unsigned long long)g_scnt_tick);
+            }
             LOG(LOG_AI, "AICR = %08X", nv);
         }
         ai_update_irq();
