@@ -14,22 +14,25 @@ arm='-mthumb -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard'
 o=[]
 def tool(n,cc,cxx,fl,iso):
     for r,c,f in(('c',cc,gf),('x',cxx,xf)):
-        o.append(f'rule {n}_{r}\n  command = {c} {f} {fl} {defs} -DGCN_DEFAULT_ISO=\\"{iso}\\" {inc} -MMD -MF $out.d -c $in -o $out\n  depfile = $out.d\n  deps = gcc\n  description = {n} $in\n')
+        o.append(f'rule {n}_{r}\n  command = {c} {f} {fl}$extra {defs} -DGCN_DEFAULT_ISO=\\"{iso}\\" {inc} -MMD -MF $out.d -c $in -o $out\n  depfile = $out.d\n  deps = gcc\n  description = {n} $in\n')
 tool('vita',f'{sdk}/bin/arm-vita-eabi-gcc',f'{sdk}/bin/arm-vita-eabi-g++',arm,'ux0:data/clashofninja2/disc')
 tool('pc',f'{tools}gcc',f'{tools}g++','','disc')
 o.append(f'rule vita_link\n  command = {sdk}/bin/arm-vita-eabi-g++ -Wl,-q $in -lSceRtc_stub -lSceLibKernel_stub -lpthread -lm -o $out\n')
 o.append(f'rule pc_link\n  command = {tools}g++ -static $in -ldbghelp -lws2_32 -o $out\n')
+# GCC does no float arithmetic in NEON without this flag, not even on vector types: it takes
+# them apart into scalars. Reordering and reciprocals stay off, so results stay close.
+neon='\n  extra = $ -funsafe-math-optimizations -fno-associative-math -fno-reciprocal-math'
 def objs(n,files):
     r=[]
     for f in files:
         d=f'build/{n}/{f.relative_to(root).as_posix()}.o'.replace('gcn-recomp/','').replace('game/','')
-        o.append(f'build {d}: {n}_{"c" if f.suffix==".c" else "x"} {f.relative_to(root).as_posix()}'); r.append(d)
+        o.append(f'build {d}: {n}_{"c" if f.suffix==".c" else "x"} {f.relative_to(root).as_posix()}'+(neon if n=='vita' and f.name=='xf.cpp' else '')); r.append(d)
     return ' '.join(r)
 vc=[f for f in core if f.name!='platform.cpp']+[root/'gcn-recomp/vita/platform_vita.cpp']
 o.append('build build/vita/bench.elf: vita_link '+objs('vita',gen+vc)); o.append('build build/pc/bench.exe: pc_link '+objs('pc',gen+core+pct))
 B=f'{sdk}/bin'; dep=' '.join(f'-Ideps/{d}/include' for d in('vitaGL','vitaShaRK'))
 o.append(f'rule app_x\n  command = {B}/arm-vita-eabi-g++ {xf} {arm} {defs} {inc} -Igcn-recomp/vita {dep} -MMD -MF $out.d -c $in -o $out\n  depfile = $out.d\n  deps = gcc\n')
-libs='-Ldeps/vitaGL/lib -Ldeps/vitaShaRK/lib -Ldeps/SceShaccCgExt/lib -Ldeps/libmathneon/lib -lvitaGL -lvitashark -lSceShaccCgExt -lmathneon -ltaihen_stub '+' '.join(f'-lSce{n}_stub' for n in('ShaccCg','Gxm','Display','Ctrl','Audio','AppMgr','AppUtil','CommonDialog','Power','KernelDmacMgr','AppMgr','Rtc','Sysmodule','LibKernel'))+' -lpthread -lm'
+libs='-Ldeps/vitaGL/lib -Ldeps/vitaShaRK/lib -Ldeps/SceShaccCgExt/lib -Ldeps/libmathneon/lib -lvitaGL -lvitashark -lSceShaccCgExt -lmathneon -ltaihen_stub -lScePerf_stub_weak '+' '.join(f'-lSce{n}_stub' for n in('ShaccCg','Gxm','Display','Ctrl','Audio','AppMgr','AppUtil','CommonDialog','Power','KernelDmacMgr','AppMgr','Rtc','Sysmodule','LibKernel'))+' -lpthread -lm'
 o.append(f'rule app_link\n  command = {B}/arm-vita-eabi-g++ -Wl,-q -Wl,-z,nocopyreloc -Wl,--undefined=pthread_cancel -Wl,--undefined=pthread_once -Wl,--wrap=fprintf,--wrap=vfprintf,--wrap=printf,--wrap=vprintf,--wrap=fputs,--wrap=puts,--wrap=fputc,--wrap=putc,--wrap=putchar,--wrap=fwrite,--wrap=fflush,--wrap=__malloc_lock,--wrap=__malloc_unlock,--wrap=pthread_mutex_init,--wrap=pthread_mutex_destroy,--wrap=pthread_mutex_lock,--wrap=pthread_mutex_trylock,--wrap=pthread_mutex_unlock,--wrap=pthread_cond_init,--wrap=pthread_cond_destroy,--wrap=pthread_cond_wait,--wrap=pthread_cond_timedwait,--wrap=pthread_cond_signal,--wrap=pthread_cond_broadcast -Wl,-Map,build/vita/app.map $in -Wl,--start-group {libs} -Wl,--end-group -o $out\n')
 o.append(f'rule velf\n  command = {B}/vita-elf-create $in $out\nrule self\n  command = {B}/vita-make-fself -c $in $out\nrule sfo\n  command = {B}/vita-mksfoex -s TITLE_ID=NCON00002 -s APP_VER=00.32 -d ATTRIBUTE2=12 "Clash of Ninja 2 Recomp" $out\nrule vpk\n  command = {B}/vita-pack-vpk -s build/vita/param.sfo -b build/vita/eboot.bin -a sce_sys/icon0.png=sce_sys/icon0.png $out\n')
 app=[]

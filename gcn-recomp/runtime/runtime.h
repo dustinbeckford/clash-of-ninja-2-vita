@@ -84,8 +84,10 @@ void step_frame();
 // the game integrates in several passes a frame); NAN ends the override.
 void step_override(double s);
 double clock_cpu_scale();
-void clock_update_limit();   // recompute g_vlimit from the next event / decrementer deadline
+void clock_update_limit();   // recompute g_vclock.limit from the next event / decrementer deadline
 void clock_pace();           // sleep if virtual time is ahead of real time (virtual clock only)
+uint64_t clock_publish_host();   // the ticker thread: read the host clock for now_ticks
+uint64_t clock_edges();       // back-edges the guest has counted
 void irq_request();          // make the running guest thread poll at its next back-edge
 uint64_t host_ns();          // wall clock since start, for diagnostics
 void rtc_set_base(time_t utc);  // what the RTC reads at guest time zero (hw/exi.cpp)

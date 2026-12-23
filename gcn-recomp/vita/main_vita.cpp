@@ -25,6 +25,8 @@
 #include <psp2/kernel/cpu.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/power.h>
+void plat_log_start();
+void plat_log_finish();
 
 #define DATA "ux0:data/clashofninja2"
 
@@ -114,6 +116,8 @@ static const char* frontend_stage_name(uint32_t stage) {
 void plat_thread_note(long tid, const char* name);
 uint64_t vita_lock_stall_ms();
 void vita_freeze_report(const char* path, const char* why);
+void vita_diag_measure();
+std::atomic<uint64_t> g_draw_wall_us{0}, g_swap_wall_us{0};
 
 static int frontend_watchdog_thread(SceSize, void*) {
     uint32_t last_frames = 0;
@@ -153,6 +157,28 @@ static int frontend_watchdog_thread(SceSize, void*) {
 }
 
 int vita_thread_load(char* out, int cap);
+int vita_pmu_report(char* out, int cap);
+
+extern std::atomic<uint64_t> g_disc_us, g_disc_bytes, g_disc_reads;
+
+// A line for each frame that took far longer than those around it, with what is known of why.
+namespace gx { extern std::atomic<uint64_t> g_tex_us, g_tex_texels, g_tex_count, g_upload_us; }
+extern std::atomic<uint64_t> g_log_us, g_log_writes;
+static void slow_frame(uint32_t frame) {
+    static uint64_t last_ns, disc_us, disc_bytes, tex_us, up_us, log_us; static double usual = 50, shader_ms; static uint32_t textures, programs, said;
+    const uint64_t now = host_ns();
+    const gx::VitaRenderStats& s = gx::render_vita_peek_stats();
+    if (s.compile_ms < shader_ms || s.textures < textures || s.programs < programs) { shader_ms = 0; textures = programs = 0; }
+    const double ms = last_ns ? (now - last_ns) / 1e6 : 0;
+    if (ms > 150 && ms > usual * 1.7 && said < 400) {
+        said++;
+        fprintf(stderr, "[slow] %.1fs frame %u: %.0f ms (usual %.0f); shaders %u, %.0f ms; textures %u, decoding %.0f ms, uploading %.0f ms; log %.0f ms; disc %.0f ms, %u KB\n", now / 1e9, frame, ms, usual,
+                s.programs - programs, s.compile_ms - shader_ms, s.textures - textures, (gx::g_tex_us - tex_us) / 1e3, (gx::g_upload_us - up_us) / 1e3, (g_log_us - log_us) / 1e3, (g_disc_us - disc_us) / 1e3, (unsigned)((g_disc_bytes - disc_bytes) >> 10));
+    }
+    usual += (std::min(ms, usual * 3) - usual) * 0.1;
+    last_ns = now; shader_ms = s.compile_ms; textures = s.textures; programs = s.programs; disc_us = g_disc_us; disc_bytes = g_disc_bytes;
+    tex_us = gx::g_tex_us; up_us = gx::g_upload_us; log_us = g_log_us;
+}
 
 static void report(uint32_t presented) {
     static uint64_t last_ns, last_ticks;
@@ -166,13 +192,23 @@ static void report(uint32_t presented) {
     int under = 0, fill = 0;
     audio_ring_stats(&under, &fill);
     const struct mallinfo heap = mallinfo();
-    fprintf(stderr, "[speed] %5.0fs  %.1f fps  game time %.0f%%  draws/frame %u  copies/frame %.1f  textures %u  shaders %u (%.0f ms)  sound gaps %d  heap %u MB in use of %u  free RAM %u MB VRAM %u MB\n",
+    fprintf(stderr, "[speed] %5.0fs  %.1f fps  game time %.0f%%  draws/frame %u  copies/frame %.1f  textures %u  shaders %u (%u kept, %.0f ms)  sound gaps %d  heap %u MB in use of %u  free RAM %u MB VRAM %u MB\n",
             now / 1e9, n / secs, (double)(ticks - last_ticks) / TB_FREQ / secs * 100.0, n ? s.draws / n : 0,
-            n ? (double)s.copies / n : 0.0, s.textures, s.programs, s.compile_ms, under,
+            n ? (double)s.copies / n : 0.0, s.textures, s.programs, s.kept, s.compile_ms, under,
             (unsigned)(heap.uordblks >> 20), (unsigned)(heap.arena >> 20),
             (unsigned)(vglMemFree(VGL_MEM_RAM) >> 20), (unsigned)(vglMemFree(VGL_MEM_VRAM) >> 20));
+    static uint64_t du, db, dr;
+    if (g_disc_reads != dr) {
+        fprintf(stderr, "[disc] %u reads, %u KB, %.0f ms\n", (unsigned)(g_disc_reads - dr), (unsigned)((g_disc_bytes - db) >> 10), (g_disc_us - du) / 1e3);
+        du = g_disc_us; db = g_disc_bytes; dr = g_disc_reads;
+    }
+    static uint64_t tu, tt, tn, uu, lu, ln;
+    fprintf(stderr, "[work] textures decoded %u, %u Ktexels, %.0f ms, uploading %.0f ms; log written %u times, %.0f ms\n", (unsigned)(gx::g_tex_count - tn),
+            (unsigned)((gx::g_tex_texels - tt) >> 10), (gx::g_tex_us - tu) / 1e3, (gx::g_upload_us - uu) / 1e3, (unsigned)(g_log_writes - ln), (g_log_us - lu) / 1e3);
+    tu = gx::g_tex_us; tt = gx::g_tex_texels; tn = gx::g_tex_count; uu = gx::g_upload_us; lu = g_log_us; ln = g_log_writes;
     static char load[512];
     if (vita_thread_load(load, sizeof load) > 0) fprintf(stderr, "[load]%s\n", load);
+    if (vita_pmu_report(load, sizeof load) > 0) fprintf(stderr, "%s", load);
     fflush(stderr);
     last_ns = now;
     last_ticks = ticks;
@@ -199,6 +235,8 @@ static void report(uint32_t presented) {
         }
         sceMsgDialogTerm();
     }
+    fflush(stderr);
+    plat_log_finish();
     sceKernelExitProcess(0);
     for (;;) sceKernelDelayThread(1000000);
 }
@@ -255,13 +293,30 @@ int main() {
     // uses host-paced frame timing for this reason; instruction-count time can stop with
     // the guest scheduler and leave its retrace waiters asleep forever.
     setenv("GCN_CLOCK", "host", 1);
+    // The game goes on to its next frame while the last is decoded (finish_overlaps, fifo.cpp).
+    setenv("GCN_GX_OVERLAP", "1", 1);
     setenv("GCN_CLOCKLOG", "1", 1);
     setenv("GCN_STALLS", "1", 1);   // what the guest thread waits on, every 60 frames
+    // Diagnostics without another build: NAME=value lines, read last so that they win.
+    if (FILE* f = fopen(DATA "/env.txt", "r")) {
+        char line[256];
+        while (fgets(line, sizeof line, f)) {
+            line[strcspn(line, "\r\n")] = 0;
+            char* eq = strchr(line, '=');
+            if (!eq || eq == line) continue;
+            *eq = 0;
+            setenv(line, eq + 1, 1);
+            fprintf(stderr, "[vita] env.txt: %s=%s\n", line, eq + 1);
+        }
+        fclose(f);
+    }
+    plat_log_start();
 
     g_save_dir = DATA "/saves";
     mem_init();
     timing_init();
     fprintf(stderr, "[vita] memory ready\n");
+    vita_diag_measure();
 
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
     vglSetShaderCachePath(DATA "/shaders");
@@ -307,7 +362,10 @@ int main() {
     uint64_t last_status = 0;
     uint32_t loop_iterations = 0;
     for (uint32_t presented = 0;;) {
-        const bool trace_loop = (++loop_iterations % 250u) == 0;
+        // GCN_VITA_TRACE=1 (env.txt): the periodic step-by-step lines, each flushed to the
+        // memory card, that say where a stopped renderer stopped. Too slow to leave on.
+        static const bool tracing = getenv("GCN_VITA_TRACE") != nullptr;
+        const bool trace_loop = (++loop_iterations % 250u) == 0 && tracing;
         g_front_loops.store(loop_iterations, std::memory_order_relaxed);
         g_front_stage.store(1, std::memory_order_relaxed);
         if (trace_loop) { fprintf(stderr, "[vita-trace] loop %u begin frames=%u batches=%u\n", loop_iterations, presented, batches); fflush(stderr); }
@@ -319,7 +377,7 @@ int main() {
         if (b) {
             batches++;
             g_front_batches.store(batches, std::memory_order_relaxed);
-            const bool trace_batch = (!presented && batches <= 24) || (batches % 60u) == 0 || (batches >= 290u && batches <= 310u);
+            const bool trace_batch = (!presented && batches <= 24) || (tracing && (batches % 60u) == 0);
             if (trace_batch) { fprintf(stderr, "[vita-trace] batch %u begin cmds=%u\n", batches, (unsigned)b->cmds.size()); fflush(stderr); }
             if (!presented) {
                 g_front_stage.store(3, std::memory_order_relaxed);
@@ -335,17 +393,22 @@ int main() {
             if (told < 3) { told++; fprintf(stderr, "[vita] drawing batch %d: %u commands\n", told, (unsigned)b->cmds.size()); }
             if (trace_batch) { fprintf(stderr, "[vita-trace] execute begin batch=%u\n", batches); fflush(stderr); }
             g_front_stage.store(4, std::memory_order_relaxed);
+            const uint64_t draw_from = sceKernelGetProcessTimeWide();
             const bool batch_presented = gx::render_vita_execute(*b);
+            g_draw_wall_us += sceKernelGetProcessTimeWide() - draw_from;
             g_front_stage.store(6, std::memory_order_relaxed);
             if (trace_batch) { fprintf(stderr, "[vita-trace] execute end batch=%u presented=%u\n", batches, batch_presented ? 1u : 0u); fflush(stderr); }
             if (batch_presented) {
                 g_front_stage.store(5, std::memory_order_relaxed);
                 gx::render_vita_show_hud(presented + 1, batches);
-                const bool trace_swap = trace_batch || presented < 3 || ((presented + 1) % 60u) == 0;
+                const bool trace_swap = trace_batch || presented < 3;
                 if (trace_swap) { fprintf(stderr, "[vita-trace] swap begin frame=%u\n", presented + 1); fflush(stderr); }
+                const uint64_t swap_from = sceKernelGetProcessTimeWide();
                 vglSwapBuffers(GL_FALSE);
+                g_swap_wall_us += sceKernelGetProcessTimeWide() - swap_from;
                 if (trace_swap) { fprintf(stderr, "[vita-trace] swap end frame=%u\n", presented + 1); fflush(stderr); }
                 presented++;
+                slow_frame(presented);
                 g_front_frames.store(presented, std::memory_order_relaxed);
                 g_front_stage.store(6, std::memory_order_relaxed);
             }

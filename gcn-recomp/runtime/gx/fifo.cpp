@@ -30,7 +30,19 @@ extern "C" {
 uint8_t g_gp_buf[64];
 uint32_t g_gp_len;
 }
-static std::vector<uint8_t> g_pending;  // unconsumed partial command bytes
+// Unconsumed partial command bytes. A vector's insert for every 32-byte line of a long draw
+// was a call and a memcpy's call each, twelve thousand times a frame.
+static struct PendingBytes {
+    std::vector<uint8_t> v = std::vector<uint8_t>(1 << 16);
+    size_t n = 0;
+    bool empty() const { return n == 0; }
+    size_t size() const { return n; }
+    uint8_t* data() { return v.data(); }
+    uint8_t operator[](size_t i) const { return v[i]; }
+    void room(size_t more) { if (n + more > v.size()) v.resize((n + more) * 2); }
+    void append(const uint8_t* p, size_t len) { room(len); memcpy(v.data() + n, p, len); n += len; }
+    void drop_front(size_t k) { n -= k; if (n) memmove(v.data(), v.data() + k, n); }
+} g_pending;
 // The whole length of g_pending's first command, once its header has arrived (else 0). A
 // game streaming a skinned model writes draws of hundreds of vertices a line at a time, and
 // each line had the parser look at the draw again only to find it still short.
@@ -131,7 +143,8 @@ bool gx::stalls_on() {
     static const bool on = getenv("GCN_STALLS") != nullptr;
     return on;
 }
-void gx::stall_add(Stall s, uint64_t us) { g_stall_us[(int)s] += us; }
+std::atomic<uint64_t> gx::g_stall_total[5];   // never reset, for the Vita overlay
+void gx::stall_add(Stall s, uint64_t us) { g_stall_us[(int)s] += us; g_stall_total[(int)s] += us; }
 gx::StallTimer::StallTimer(Stall st) : s(st), t0(stalls_on() ? now_us() : 0) {}
 gx::StallTimer::~StallTimer() {
     if (t0) stall_add(s, now_us() - t0);
@@ -257,6 +270,19 @@ static void fe_thread_main() {
             start = g_fe_done;
         }
         turns_reached(start);
+        // GCN_FE_DELAY_US=<us>, from frame GCN_FE_DELAY_FROM on: holds the front end back once
+        // a frame, to show up a game racing it (see finish_overlaps).
+        static const int delay_us = getenv("GCN_FE_DELAY_US") ? atoi(getenv("GCN_FE_DELAY_US")) : 0;
+        if (delay_us) {
+            static const uint32_t from = getenv("GCN_FE_DELAY_FROM") ? (uint32_t)atoi(getenv("GCN_FE_DELAY_FROM")) : 0;
+            static uint32_t last;
+            const uint32_t f = gx::g_frames_submitted.load();
+            if (f != last && f >= from) {
+                last = f;
+                const uint64_t t = now_us() + (uint64_t)delay_us;
+                while (now_us() < t) {}
+            }
+        }
         gx::process(chunk.data(), (uint32_t)chunk.size(), false);
         {
             std::lock_guard<std::mutex> lk(g_fe_mutex);
@@ -361,13 +387,31 @@ static bool token_eager() {
     return on;
 }
 
+// GCN_GX_OVERLAP=1: a draw-done is signalled without waiting for the front end, so that the
+// game computes its next frame while this one is decoded. Without it the two take turns
+// at every frame's end, which on a slow host is most of what two cores could save. The guest
+// still never gets more than kFeMaxFrames ahead. It is only right for a game that does not
+// rewrite, within that time, vertex arrays or textures of the frame before: compare
+// GCN_BATCHHASH (bench_main.cpp) with and without it, and with GCN_FE_DELAY_US.
+// Loading a scene is where one does rewrite them, over the scene before's, so it waits as
+// usual for a second after any disc read. A movie rewrites its textures every frame too, and
+// needs no help, so only a frame after one of many draws overlaps.
+namespace gx { extern uint32_t g_skim_draws; }
+static uint32_t g_frame_draws, g_frame_draws_from;   // the last whole frame's draw commands
+static constexpr uint32_t kOverlapDraws = 300;
+std::atomic<uint32_t> gx::g_disc_read_frame{0};
+static bool finish_overlaps() {
+    static const bool on = getenv("GCN_GX_OVERLAP") != nullptr;
+    return on && g_frame_draws >= kOverlapDraws && gx::g_frames_submitted.load() - gx::g_disc_read_frame.load() > 60;
+}
+
 static void skim_sync(gx::SkimSync kind, uint32_t value, std::vector<uint8_t>&) {
     switch (kind) {
     case gx::SkimSync::Token:
     case gx::SkimSync::TokenInt:
     case gx::SkimSync::Finish:
         fe_submit();
-        if (kind == gx::SkimSync::Finish || token_eager()) fe_wait_idle();
+        if ((kind == gx::SkimSync::Finish && !finish_overlaps()) || token_eager()) fe_wait_idle();
         else g_token_at = g_fe_handed;
         if (kind != gx::SkimSync::Finish) {
             g_tok_latest = (uint16_t)value;
@@ -379,6 +423,8 @@ static void skim_sync(gx::SkimSync kind, uint32_t value, std::vector<uint8_t>&) 
         break;
     case gx::SkimSync::Frame:
         fe_submit();
+        g_frame_draws = gx::g_skim_draws - g_frame_draws_from;
+        g_frame_draws_from = gx::g_skim_draws;
         g_frame_ends.push_back(g_fe_handed);
         while (g_frame_ends.size() > kFeMaxFrames) {
             const uint64_t at = g_frame_ends.front();
@@ -426,12 +472,12 @@ static void cp_feed(const uint8_t* data, uint32_t len) {
     if (g_pending.empty()) {
         uint32_t used = cp_consume(data, len, &need);
         if (used < len) {
-            g_pending.assign(data + used, data + len);
+            g_pending.append(data + used, len - used);
             g_pending_need = need;
         }
         return;
     }
-    g_pending.insert(g_pending.end(), data, data + len);
+    g_pending.append(data, len);
     static size_t warned = 1 << 16;
     if (g_pending.size() > warned) {
         warned *= 4;
@@ -440,7 +486,7 @@ static void cp_feed(const uint8_t* data, uint32_t len) {
     }
     if (g_pending.size() < g_pending_need) return;
     uint32_t used = cp_consume(g_pending.data(), (uint32_t)g_pending.size(), &need);
-    g_pending.erase(g_pending.begin(), g_pending.begin() + used);
+    g_pending.drop_front(used);
     g_pending_need = g_pending.empty() ? 0 : need;
 }
 
@@ -554,9 +600,11 @@ static bool cp_drain() {
 // heavy scene, where this path was a fifth of the guest thread -- so the common case is
 // kept short: the line inside RAM without dma_fit's call, the watermarks checked once,
 // and the buffer shifted only when it held more than the line.
+static bool gp_line_continues(uint32_t& wptr);
 static void gp_flush32() {
     uint32_t& wptr = pi_fifo_wptr();
     uint32_t addr = wptr & 0x03FFFFFF;
+    if (gp_line_continues(wptr)) return;
     const uint32_t fit = (addr & 0x01FFFFFF) + 32 <= RAM_SIZE ? 32u : dma_fit("write-gather", addr, 32);
     memcpy(phys_ptr(addr), g_gp_buf, fit);
     addr += 32;
@@ -573,6 +621,32 @@ static void gp_flush32() {
     }
     if (g_gp_len > 32) memmove(g_gp_buf, g_gp_buf + 32, g_gp_len - 32);
     g_gp_len -= 32;
+}
+
+// The commonest line of all: the next of a draw whose end is further on yet, with the GP
+// caught up and nothing about the FIFO changed since. All the long way round would do is put
+// it in the FIFO and in g_pending and move the pointers on by a line; the distance stays 0,
+// so the watermarks, the breakpoint bit and the interrupt stay as the last drain left them.
+static bool gp_line_continues(uint32_t& wptr) {
+    static const bool off = getenv("GCN_FEED_DUMP") != nullptr || getenv("GCN_GP_LONG") != nullptr;
+    const uint32_t addr = wptr & 0x03FFFFFF, next = addr + 32;
+    if (!g_cp_settled || g_pending.n == 0 || g_pending.n + 32 >= g_pending_need || (addr & 31) || g_gp_len != 32 ||
+        (g_cp_cr & (CP_CR_LINK | CP_CR_READ | CP_CR_BPEN)) != (CP_CR_LINK | CP_CR_READ) || g_cp_rptr != addr ||
+        next > pi_fifo_end() || next >= cp_end_excl() || addr < (g_cp_base & 0x03FFFFE0) || next > RAM_SIZE || off)
+        return false;
+    g_pending.room(32);
+    uint8_t* const to = phys_ptr(addr);
+    uint8_t* const also = g_pending.v.data() + g_pending.n;
+    typedef uint32_t Line __attribute__((vector_size(16), aligned(1), may_alias));
+    const Line a = ((const Line*)g_gp_buf)[0], b = ((const Line*)g_gp_buf)[1];
+    ((Line*)to)[0] = a; ((Line*)to)[1] = b;
+    ((Line*)also)[0] = a; ((Line*)also)[1] = b;
+    g_pending.n += 32;
+    wptr = (wptr & 0x04000000) | next;
+    g_cp_wptr = wptr;
+    g_cp_rptr = next;
+    g_gp_len = 0;
+    return true;
 }
 
 extern "C" void gp_flush_line() { gp_flush32(); }

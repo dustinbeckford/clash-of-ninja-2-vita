@@ -89,6 +89,7 @@ enum { CTX_GPR = 0x000, CTX_CR = 0x080, CTX_LR = 0x084, CTX_CTR = 0x088, CTX_XER
        CTX_MODE = 0x1A0, CTX_STATE = 0x1A2, CTX_GQR = 0x1A4, CTX_PSF = 0x1C8 };
 enum { OS_CONTEXT_STATE_EXC = 0x02 };
 
+void msr_written(uint32_t msr);
 static void cpu_to_context(const CPU* c, uint32_t ctx, uint32_t srr0) {
     for (int i = 0; i < 32; i++) mem_w32(ctx + CTX_GPR + 4 * i, c->r[i]);
     mem_w32(ctx + CTX_CR, cpu_get_cr(c));
@@ -116,6 +117,7 @@ static void context_to_cpu(CPU* c, uint32_t ctx) {
     c->fpscr = mem_r32(ctx + CTX_FPSCR);
     c->fprf_pending = 0;
     c->msr = mem_r32(ctx + CTX_SRR1);
+    msr_written(c->msr);
     for (int i = 0; i < 8; i++) c->gqr[i] = mem_r32(ctx + CTX_GQR + 4 * i);
 }
 
@@ -347,8 +349,37 @@ static void irq_deliver(CPU* c, uint32_t exc) {
     fatal("exception handler %08X for exception %u returned", handler, exc);
 }
 
+uint32_t gx_frames_submitted();
+void clock_switch_to_host(double scale);   // cpu.cpp
+static void* ticker_thread_entry(void*);
+// GCN_POLLSTAT=1: polls a frame, and how many of them found an interrupt waiting for the game
+// to let interrupts in again.
+static uint32_t g_polls, g_polls_masked;
+static void poll_stat() {
+    static const bool on = getenv("GCN_POLLSTAT") != nullptr;
+    static uint32_t frame;
+    if (!on || gx_frames_submitted() < frame + 60) return;
+    const uint32_t n = gx_frames_submitted() - frame;
+    fprintf(stderr, "[polls] f%u: %u a frame, %u of them masked\n", frame + n, g_polls / n, g_polls_masked / n);
+    frame += n; g_polls = g_polls_masked = 0;
+}
+
+bool g_irq_waiting;   // an interrupt is due and the game has them off; the guest's thread only
+void msr_written(uint32_t msr) {
+    if (g_irq_waiting && (msr & MSR_EE)) { g_irq_waiting = false; irq_request(); }
+}
+
 extern "C" void irq_poll(CPU* c) {
     if (g_quit) plat_thread_exit();
+    g_polls++;
+    poll_stat();
+    static const char* const sw = getenv("GCN_CLOCK_SWITCH");
+    static bool switched;
+    if (sw && !switched && gx_frames_submitted() >= (uint32_t)atoi(sw)) {
+        switched = true;
+        clock_switch_to_host(strchr(sw, ':') ? atof(strchr(sw, ':') + 1) : 1.0);
+        plat_thread_start(ticker_thread_entry, nullptr, 0x10000);
+    }
     debug_guest_check("interrupt poll");
     clock_pace();
     events_run_due();
@@ -361,7 +392,18 @@ extern "C" void irq_poll(CPU* c) {
     clock_update_limit();
     bool ext = (g_pi_intsr.load() & g_pi_intmr.load()) != 0;
     if (!ext && !g_dec_pending) return;
-    if (!(c->msr & MSR_EE)) { irq_request(); return; }  // poll again at the next back-edge
+    if (!(c->msr & MSR_EE)) {
+        // Taken when the game lets interrupts in again (msr_written). Asking for a poll at
+        // the next back-edge instead, as this did, polled at every back-edge until then: on
+        // the host clock that is three readings of the clock and a lock each time, and a host
+        // slower than the retrace has one waiting through most of a frame. On the Vita it
+        // was most of a second a frame.
+        g_polls_masked++;
+        g_irq_waiting = true;
+        static const bool each = getenv("GCN_POLL_EACH") != nullptr;
+        if (each) irq_request();
+        return;
+    }
     if (ext) { LOG(LOG_THREAD, "deliver external irq: intsr=%08X intmr=%08X", g_pi_intsr.load(), g_pi_intmr.load()); irq_deliver(c, 4); return; }
     g_dec_pending = false;
     irq_deliver(c, 8);
@@ -371,7 +413,7 @@ extern "C" void irq_poll(CPU* c) {
 // decrementer is due. The virtual clock needs none; the back-edge count does it.
 static void ticker_main() {
     while (!g_quit) {
-        uint64_t now = now_ticks();
+        uint64_t now = clock_publish_host();
         if (g_next_event_at.load() <= now || g_dec_deadline.load() <= now) irq_request();
         plat_sleep_ns(200000);
     }

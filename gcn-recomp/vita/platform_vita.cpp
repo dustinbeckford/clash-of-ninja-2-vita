@@ -12,6 +12,7 @@
 #include <vector>
 #include <pthread.h>
 #include <strings.h>
+#include <unistd.h>
 #include <psp2/io/dirent.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
@@ -28,12 +29,15 @@ void* plat_reserve(size_t, void*) { return nullptr; }
 bool plat_commit(void*, size_t) { return false; }
 
 // ---- diagnostics ----
+void plat_log_start();
+void plat_log_finish();
 void plat_backtrace_print() {}
 // A fault is left to the system, which writes a core dump (ux0:data/psp2core-*) that says
 // more than a handler here could.
 void plat_install_crash_handlers(void (*)(), void (*)(const void*, int)) {}
 void plat_watchdog(int, int) {}
 void plat_record_fatal(const char* msg) {
+    plat_log_finish();
     SceUID f = sceIoOpen("ux0:data/clashofninja2/fatal.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
     if (f < 0) return;
     sceIoWrite(f, msg, strlen(msg));
@@ -41,6 +45,7 @@ void plat_record_fatal(const char* msg) {
 }
 void plat_exit_now(int code) {
     fflush(nullptr);
+    plat_log_finish();
     sceKernelExitProcess(code);
     for (;;) {}
 }
@@ -366,13 +371,81 @@ size_t __wrap_fwrite(const void* p, size_t s, size_t n, FILE* f) { StdioLock l; 
 int __wrap_fflush(FILE* f) { StdioLock l; return __real_fflush(f); }
 }
 
+// ---- the log, written behind the game's back ----
+// A line of the log used to go to the memory card at once, by the thread that said it, and
+// everybody else with something to say waited for the lock meanwhile. It now goes to memory,
+// and a thread of the lowest priority writes that out four times a second. A crash can lose
+// the last quarter second; fatal() and a normal exit write everything and turn this off.
+// GCN_LOG_DIRECT=1 is the old way.
+std::atomic<uint64_t> g_log_us{0}, g_log_writes{0};
+static SceKernelLwMutexWork g_log_lock __attribute__((aligned(8)));   // the buffer
+static SceKernelLwMutexWork g_log_file __attribute__((aligned(8)));   // the file; taken first
+static constexpr size_t kLogMax = 96 << 10;
+static char g_log_buf[2][kLogMax];
+static size_t g_log_fill;
+static unsigned g_log_lost;
+static int g_log_side, g_log_fd = -1;
+static std::atomic<bool> g_log_behind{false};
+static void log_drain() {
+    sceKernelLockLwMutex(&g_log_file, 1, nullptr);
+    sceKernelLockLwMutex(&g_log_lock, 1, nullptr);
+    const char* from = g_log_buf[g_log_side];
+    const size_t n = g_log_fill;
+    const unsigned lost = g_log_lost;
+    g_log_side ^= 1; g_log_fill = 0; g_log_lost = 0;
+    sceKernelUnlockLwMutex(&g_log_lock, 1);
+    if (n) {
+        const uint64_t t = sceKernelGetProcessTimeWide();
+        for (size_t at = 0; at < n;) {
+            const int w = write(g_log_fd, from + at, n - at);
+            if (w <= 0) break;
+            at += (size_t)w;
+        }
+        if (lost) {
+            char said[64];
+            write(g_log_fd, said, (size_t)sceClibSnprintf(said, sizeof said, "[log] %u bytes lost here\n", lost));
+        }
+        g_log_us += sceKernelGetProcessTimeWide() - t; g_log_writes++;
+    }
+    sceKernelUnlockLwMutex(&g_log_file, 1);
+}
+static int log_thread(SceSize, void*) {
+    while (g_log_behind.load()) { sceKernelDelayThread(250000); log_drain(); }
+    return sceKernelExitDeleteThread(0);
+}
+// newlib calls this for stderr, with the stdio lock held.
+static _READ_WRITE_RETURN_TYPE log_write(struct _reent*, void*, const char* p, _READ_WRITE_BUFSIZE_TYPE n) {
+    if (!g_log_behind.load()) return write(g_log_fd, p, n);
+    sceKernelLockLwMutex(&g_log_lock, 1, nullptr);
+    if (g_log_fill + (size_t)n <= kLogMax) { memcpy(g_log_buf[g_log_side] + g_log_fill, p, n); g_log_fill += n; }
+    else g_log_lost += n;
+    sceKernelUnlockLwMutex(&g_log_lock, 1);
+    return n;
+}
+void plat_log_start() {   // after stderr has been given its file
+    if (getenv("GCN_LOG_DIRECT")) return;
+    if (sceKernelCreateLwMutex(&g_log_lock, "log", 0, 0, nullptr) < 0 ||
+        sceKernelCreateLwMutex(&g_log_file, "logfile", 0, 0, nullptr) < 0) return;
+    fflush(stderr);
+    g_log_fd = fileno(stderr);
+    const SceUID t = sceKernelCreateThread("log", log_thread, 0xBF, 16 << 10, 0, 0, nullptr);
+    if (g_log_fd < 0 || t < 0) return;
+    g_log_behind = true;
+    stderr->_write = log_write;
+    sceKernelStartThread(t, 0, nullptr);
+}
+void plat_log_finish() {   // everything out, and from here on directly
+    if (!g_log_behind.exchange(false)) return;
+    log_drain();
+}
+
 // ---- the freeze report ----
 // Written with the kernel's own formatter and file calls, so that it still comes out when
 // a thread holding the stdio or malloc lock has stopped and everything that prints with it.
-static constexpr int kKnownMax = 48;
-static SceUID g_known_tid[kKnownMax];
-static const char* g_known_name[kKnownMax];
-static std::atomic<int> g_known_n{0};
+static constexpr int kKnownMax = 48;   // pmu_vita.cpp too
+SceUID g_known_tid[kKnownMax];
+const char* g_known_name[kKnownMax];
+std::atomic<int> g_known_n{0};
 void plat_thread_note(long tid, const char* name) {
     const int i = g_known_n.fetch_add(1);
     if (i >= kKnownMax) return;
@@ -385,7 +458,9 @@ int gx_fe_debug_state(char* out, int cap);   // gx/fifo.cpp
 
 static uint64_t held_ms(const LockWatch& w, uint64_t now_us) {
     const SceUID o = w.owner.load();
-    return o ? (now_us - w.since_us.load()) / 1000 : 0;
+    // The lock may have been taken after now_us was read: that is 0 ms, not a wrapped number.
+    const uint64_t since = w.since_us.load();
+    return o && now_us > since ? (now_us - since) / 1000 : 0;
 }
 // How long the stdio or malloc lock has been held by one thread, in milliseconds (0 when free).
 uint64_t vita_lock_stall_ms() {
@@ -635,6 +710,22 @@ void operator delete(void* p, size_t) noexcept { free(p); }
 void operator delete[](void* p, size_t) noexcept { free(p); }
 
 // ---- how busy each thread is ----
+// Microseconds run so far by the game's threads, the command stream's, the vertex
+// transform's, the screen's, and the rest, for the overlay (diag_vita.cpp).
+void vita_stage_times(uint64_t out[5]) {
+    for (int k = 0; k < 5; k++) out[k] = 0;
+    const int known = g_known_n.load() < kKnownMax ? g_known_n.load() : kKnownMax;
+    for (int i = 0; i < known; i++) {
+        SceKernelThreadInfo info;
+        memset(&info, 0, sizeof info);
+        info.size = sizeof info;
+        if (sceKernelGetThreadInfo(g_known_tid[i], &info) < 0) continue;
+        const char* n = g_known_name[i];
+        const int k = !strcmp(n, "guest") ? 0 : !strcmp(n, "gx-frontend") ? 1 : !strcmp(n, "gx-transform") ? 2 : !strcmp(n, "vita-render") ? 3 : 4;
+        out[k] += info.runClocks;
+    }
+}
+
 // Each recorded thread's share of one core since the last call, in percent, for the
 // [load] line: which stage holds a slow frame up.
 int vita_thread_load(char* out, int cap) {

@@ -93,6 +93,27 @@ static std::vector<int16_t> g_dtk_buf;  // decoded stereo samples not yet consum
 static size_t g_dtk_buf_pos;
 static double g_dtk_pos;  // fractional position for rate conversion
 
+// The stream comes off the disc in pieces, not block by block: a block is 32 bytes, 1,700 of
+// them a second, and each was a file read of its own (a third of a core on the Vita). The
+// disc does not change, so a piece stays good wherever the stream is moved to.
+// Caller holds g_dtk_mutex.
+static bool dtk_read_block(uint64_t at, uint8_t* blk) {
+    static uint8_t piece[8192];
+    static uint64_t piece_at;
+    static uint32_t piece_len;
+    if (at < piece_at || at + 32 > piece_at + piece_len) {
+        // Never past the end of the stream, which may be the end of the disc.
+        const uint64_t end = (uint64_t)g_dtk.start + g_dtk.len;
+        const uint32_t n = end > at + 32 ? (uint32_t)std::min<uint64_t>(sizeof piece, end - at) : 32;
+        piece_len = 0;
+        if (!iso_read(at, piece, n)) return iso_read(at, blk, 32);
+        piece_at = at;
+        piece_len = n;
+    }
+    memcpy(blk, piece + (at - piece_at), 32);
+    return true;
+}
+
 // Decode one 32-byte block (28 stereo samples). Caller holds g_dtk_mutex.
 static bool dtk_decode_block() {
     if (!g_dtk.playing || g_dtk.len == 0) return false;
@@ -102,7 +123,7 @@ static bool dtk_decode_block() {
         g_dtk.len = g_dtk.next_len;
     }
     uint8_t blk[32];
-    if (!iso_read(g_dtk.cur, blk, 32)) { g_dtk.playing = false; return false; }
+    if (!dtk_read_block(g_dtk.cur, blk)) { g_dtk.playing = false; return false; }
     g_dtk.cur += 32;
     g_dtk_buf.erase(g_dtk_buf.begin(), g_dtk_buf.begin() + g_dtk_buf_pos);
     g_dtk_buf_pos = 0;

@@ -5,6 +5,9 @@
 // textures, Z freeze, logic ops, a constant destination alpha under a blend that reads the
 // source's, and writing copies back to RAM.
 #include "render_vita.h"
+#include <atomic>
+#include <arm_neon.h>
+void vita_diag_lines(char out[4][64], uint32_t frames, double secs);   // diag_vita.cpp
 #include "shadergen_vita.h"
 #include "runtime.h"
 #include "ipl_font.h"
@@ -26,6 +29,7 @@ static constexpr int SCREEN_W = 960, SCREEN_H = 544;
 static uint32_t g_present_count;
 uint32_t present_count() { return g_present_count; }
 static VitaRenderStats g_stats;
+const VitaRenderStats& render_vita_peek_stats() { return g_stats; }
 VitaRenderStats render_vita_take_stats() { VitaRenderStats s = g_stats; g_stats = {}; return s; }
 
 static void once(uint32_t bit, const char* what) {
@@ -48,17 +52,84 @@ static void compiler_message(const char* msg, shark_log_level level, int line) {
     if (level != SHARK_LOG_INFO) fprintf(stderr, "[vita-gx] line %d: %s\n", line, msg);
 }
 
+// ---- compiled programs, kept on the memory card ----
+// Sony's compiler takes about 0.4 s for each, and a first fight needs some twenty. One file,
+// only ever added to: a header, then records. Each carries a checksum, since vitaGL trusts
+// what it is given; reading stops at the first bad one and the file is cut there.
+// GCN_NO_SHADER_CACHE=1 leaves it out.
+struct PackHead { uint32_t magic, type; uint64_t src; uint32_t src_len, len; uint64_t sum; };
+static constexpr uint32_t PACK_MAGIC = 0x31534E43;   // "CNS1"; new number when vitaGL is changed
+static constexpr uint32_t PACK_MAX = 256 * 1024;
+static const char* PACK_PATH = "ux0:data/clashofninja2/shaders/programs.bin";
+struct Packed { uint32_t src_len; std::vector<uint8_t> bin; };
+static std::unordered_map<uint64_t, Packed> g_pack;
+static bool g_pack_on;
+
+static uint64_t fnv64(const void* d, size_t n, uint64_t h = 14695981039346656037ull) {
+    const uint8_t* p = (const uint8_t*)d;
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+static uint64_t pack_key(GLenum type, const std::string& src) {
+    const uint32_t t = type == GL_VERTEX_SHADER;
+    return fnv64(src.data(), src.size(), fnv64(&t, 4));
+}
+static void pack_open() {
+    g_pack_on = getenv("GCN_NO_SHADER_CACHE") == nullptr;
+    if (!g_pack_on) return;
+    FILE* f = fopen(PACK_PATH, "rb");
+    if (!f) return;
+    long good = 0; bool bad = false;
+    PackHead h;
+    std::vector<uint8_t> all;
+    for (;;) {
+        const size_t got = fread(&h, 1, sizeof h, f);
+        if (got == 0) break;
+        if (got != sizeof h || h.magic != PACK_MAGIC || h.len == 0 || h.len > PACK_MAX) { bad = true; break; }
+        std::vector<uint8_t> b(h.len);
+        if (fread(b.data(), 1, h.len, f) != h.len || fnv64(b.data(), h.len) != h.sum) { bad = true; break; }
+        const uint8_t* hp = (const uint8_t*)&h;
+        all.insert(all.end(), hp, hp + sizeof h); all.insert(all.end(), b.begin(), b.end());
+        g_pack[h.src] = {h.src_len, std::move(b)};
+        good += (long)(sizeof h + h.len);
+    }
+    fclose(f);
+    if (bad) {
+        fprintf(stderr, "[vita-gx] kept programs: a bad record after %ld bytes, dropped\n", good);
+        if ((f = fopen(PACK_PATH, "wb"))) { fwrite(all.data(), 1, all.size(), f); fclose(f); }
+    }
+    fprintf(stderr, "[vita-gx] kept programs: %u, %ld bytes\n", (unsigned)g_pack.size(), good);
+}
+static void pack_add(GLenum type, const std::string& src, GLuint s) {
+    if (!g_pack_on) return;
+    std::vector<uint8_t> b(PACK_MAX);
+    GLsizei n = 0;
+    vglGetShaderBinary(s, (GLsizei)b.size(), &n, b.data());
+    if (n <= 0 || n > (GLsizei)b.size()) return;
+    b.resize((size_t)n);
+    PackHead h{PACK_MAGIC, (uint32_t)type, pack_key(type, src), (uint32_t)src.size(), (uint32_t)n, fnv64(b.data(), b.size())};
+    FILE* f = fopen(PACK_PATH, "ab");
+    if (!f) { g_pack_on = false; return; }
+    fwrite(&h, 1, sizeof h, f); fwrite(b.data(), 1, b.size(), f);
+    fclose(f);
+}
+
 static GLuint compile(GLenum type, const std::string& src) {
     // The plain types mean GLSL to vitaGL, which puts off translating it until the program
     // is linked and reports it compiled meanwhile. These say the source is already Cg.
     GLuint s = glCreateShader(type == GL_VERTEX_SHADER ? GL_CG_VERTEX_SHADER_EXT : GL_CG_FRAGMENT_SHADER_EXT);
+    GLint ok = 0;
+    if (auto it = g_pack.find(pack_key(type, src)); it != g_pack.end() && it->second.src_len == src.size()) {
+        glShaderBinary(1, &s, 0, it->second.bin.data(), (GLsizei)it->second.bin.size());
+        glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+        if (ok) { g_stats.kept++; return s; }
+    }
     const char* p = src.c_str();
     const GLint n = (GLint)src.size();
     glShaderSource(s, 1, &p, &n);
     fprintf(stderr, "[vita-gx] compile begin type=%s bytes=%u\n", type == GL_VERTEX_SHADER ? "vs" : "fs", (unsigned)src.size()); fflush(stderr);
     glCompileShader(s);
     fprintf(stderr, "[vita-gx] compile end type=%s id=%u\n", type == GL_VERTEX_SHADER ? "vs" : "fs", s); fflush(stderr);
-    GLint ok = 0;
     glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
     if (!ok) {
         char log[2048] = {};
@@ -68,6 +139,7 @@ static GLuint compile(GLenum type, const std::string& src) {
         glDeleteShader(s);
         return 0;
     }
+    pack_add(type, src, s);
     return s;
 }
 
@@ -100,9 +172,13 @@ static const Program& get_program(const VitaKey& k) {
     const bool fog = k.fog != 0;
     GLuint& vs = g_vs[k.ntex][fog];
     if (!vs) vs = compile(GL_VERTEX_SHADER, gen_vita_vs(k.ntex, fog));
-    GLuint fs = compile(GL_FRAGMENT_SHADER, gen_vita_fs(k));
+    const std::string text = gen_vita_fs(k);
+    const uint64_t t1 = host_ns();
+    GLuint fs = compile(GL_FRAGMENT_SHADER, text);
+    const uint64_t t2 = host_ns();
     Program p;
     p.id = link(vs, fs, k.ntex);
+    fprintf(stderr, "[vita-gx] program %u: source %.1f ms, shader %.1f ms, link %.1f ms\n", p.id, (t1 - t0) / 1e6, (t2 - t1) / 1e6, (host_ns() - t2) / 1e6);
     if (p.id) {
         auto u = [&](const char* n) { return glGetUniformLocation(p.id, n); };
         p.row = u("u_row"); p.psize = u("u_psize"); p.fog = u("u_fog"); p.fogcolor = u("u_fogcolor");
@@ -131,12 +207,11 @@ static GLuint g_white, g_status_tex;
 static GLint g_copy_rect, g_copy_mode, g_blit_rect;
 static GLuint g_vbo[3], g_ebo[3];
 static constexpr uint32_t STATUS_W = 480, STATUS_H = 272;
-static constexpr uint32_t HUD_W = 640, HUD_H = 64;
+static constexpr uint32_t HUD_W = 768, HUD_H = 84;
 static std::vector<uint32_t> g_status_pixels(STATUS_W * STATUS_H);
 static std::vector<uint32_t> g_hud_pixels(HUD_W * HUD_H);
 static GLuint g_hud_tex;
 static uint32_t g_status_frame;
-static std::vector<uint32_t> g_rebased_indices;
 static int g_ring;
 
 static const char* kQuadVS =
@@ -179,6 +254,7 @@ static void copy_mode(uint32_t format, float m[24]) {
 
 void render_vita_init() {
     shark_install_log_cb(compiler_message);
+    pack_open();
     static const uint32_t white[64] = {
 #define W8 ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u
         W8, W8, W8, W8, W8, W8, W8, W8};
@@ -264,7 +340,9 @@ struct GlTex { GLuint tex; uint32_t w, h, levels; bool efb; };
 static std::unordered_map<uint32_t, GlTex> g_textures;
 static std::vector<uint32_t> g_dead;
 
+std::atomic<uint64_t> g_upload_us{0};
 static void upload_texture(const TexData& t) {
+    const uint64_t from = host_ns();
     GlTex g{0, t.width, t.height, (uint32_t)t.levels.size(), false};
     glGenTextures(1, &g.tex);
     glBindTexture(GL_TEXTURE_2D, g.tex);
@@ -278,6 +356,7 @@ static void upload_texture(const TexData& t) {
     if (old != g_textures.end()) glDeleteTextures(1, &old->second.tex);
     g_textures[t.id] = g;
     g_stats.textures++;
+    g_upload_us += (host_ns() - from) / 1000;
 }
 
 static void drop_textures(const Batch& b) {
@@ -574,6 +653,7 @@ static uint32_t status_color(uint8_t r, uint8_t g, uint8_t b) {
 static void status_rect(int x, int y, int w, int h, uint32_t color) {
     const int x0 = std::max(0, x), y0 = std::max(0, y);
     const int x1 = std::min((int)STATUS_W, x + w), y1 = std::min((int)STATUS_H, y + h);
+    if (x0 >= x1) return;
     for (int py = y0; py < y1; py++)
         std::fill(g_status_pixels.begin() + (size_t)py * STATUS_W + x0,
                   g_status_pixels.begin() + (size_t)py * STATUS_W + x1, color);
@@ -595,6 +675,7 @@ static void status_text(int x, int y, const char* text, uint32_t color, int scal
 static void hud_rect(int x, int y, int w, int h, uint32_t color) {
     const int x0 = std::max(0, x), y0 = std::max(0, y);
     const int x1 = std::min((int)HUD_W, x + w), y1 = std::min((int)HUD_H, y + h);
+    if (x0 >= x1) return;
     for (int py = y0; py < y1; py++)
         std::fill(g_hud_pixels.begin() + (size_t)py * HUD_W + x0,
                   g_hud_pixels.begin() + (size_t)py * HUD_W + x1, color);
@@ -609,18 +690,29 @@ static void hud_text(int x, int y, const char* text, uint32_t color, int scale =
 }
 
 void render_vita_show_hud(uint32_t presented, uint32_t batches) {
-    std::fill(g_hud_pixels.begin(), g_hud_pixels.end(), status_color(8, 14, 31));
-    hud_rect(0, 0, HUD_W, 4, status_color(35, 184, 211));
-    char line[64];
-    snprintf(line, sizeof line, "FRAME %06u  BATCH %06u", presented, batches);
-    hud_text(12, 7, line, status_color(245, 248, 255));
-    hud_text(12, 38, "EXIT IF NUMBERS FREEZE", status_color(255, 198, 74));
+    // Drawn by the CPU and uploaded, so twice a second and not every frame.
+    static uint64_t since;
+    static uint32_t frames_then;
+    (void)batches;
+    const uint64_t now = host_ns();
+    const bool redraw = !since || now - since >= 500000000ull;
+    if (redraw) {
+        const uint32_t frames = presented - frames_then;
+        const double secs = since ? (now - since) / 1e9 : 1e9;
+        since = now;
+        frames_then = presented;
+        std::fill(g_hud_pixels.begin(), g_hud_pixels.end(), status_color(8, 14, 31));
+        hud_rect(0, 0, HUD_W, 4, status_color(35, 184, 211));
+        char line[4][64];
+        vita_diag_lines(line, frames, secs);
+        for (int i = 0; i < 4; i++) hud_text(8, 7 + 19 * i, line[i], i ? status_color(255, 198, 74) : status_color(245, 248, 255));
+    }
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(10, SCREEN_H - (int)HUD_H - 10, HUD_W, HUD_H);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, g_hud_tex);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, HUD_W, HUD_H, GL_RGBA, GL_UNSIGNED_BYTE, g_hud_pixels.data());
+    if (redraw) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, HUD_W, HUD_H, GL_RGBA, GL_UNSIGNED_BYTE, g_hud_pixels.data());
     glBindSampler(0, 0);
     plain_state();
     glUseProgram(g_blit_prog);
@@ -676,9 +768,10 @@ void render_vita_show_status(const char* phase, uint32_t progress, uint32_t shad
 uint32_t render_vita_program_count() { return (uint32_t)g_programs.size(); }
 
 bool render_vita_execute(Batch& b) {
+    static const bool tracing = getenv("GCN_VITA_TRACE") != nullptr;   // see main_vita.cpp
     static unsigned traced_batches;
     const unsigned batch_number = traced_batches + 1;
-    const bool trace_batch = traced_batches < 24 || (batch_number % 60u) == 0 || (batch_number >= 290u && batch_number <= 310u);
+    const bool trace_batch = traced_batches < 24 || (tracing && (batch_number % 60u) == 0);
     if (trace_batch) { fprintf(stderr, "[vita-trace] renderer begin batch=%u cmds=%u textures=%u indices=%u\n", batch_number, (unsigned)b.cmds.size(), (unsigned)b.new_textures.size(), (unsigned)b.indices.size()); fflush(stderr); }
     drop_textures(b);
     for (auto& t : b.new_textures) {
@@ -695,19 +788,23 @@ bool render_vita_execute(Batch& b) {
     if (!b.indices.empty()) {
         // vitaGL's BaseVertex path folds the signed base into SceGxmIndexFormat.
         // Rebase the indices here instead, so the Vita sees only ordinary U32 indices.
-        g_rebased_indices = b.indices;
+        // The indices are the batch's own to change: copying them first cost a pass over memory.
         for (const Cmd& c : b.cmds) {
             if (c.type != CmdType::Draw) continue;
-            if ((uint64_t)c.first + c.count > g_rebased_indices.size())
+            if ((uint64_t)c.first + c.count > b.indices.size())
                 fatal("draw index range exceeds the batch index buffer");
-            for (uint32_t i = c.first; i < c.first + c.count; i++) {
-                const int64_t index = (int64_t)g_rebased_indices[i] + c.base_vertex;
-                if (index < 0 || index > UINT32_MAX) fatal("rebased draw index is out of range");
-                g_rebased_indices[i] = (uint32_t)index;
+            uint32_t* p = b.indices.data() + c.first;
+            uint32_t i = 0;
+            const uint32x4_t base = vdupq_n_u32((uint32_t)c.base_vertex);
+            for (; i + 8 <= c.count; i += 8) {
+                __builtin_prefetch(p + i + 32, 1);
+                vst1q_u32(p + i, vaddq_u32(vld1q_u32(p + i), base));
+                vst1q_u32(p + i + 4, vaddq_u32(vld1q_u32(p + i + 4), base));
             }
+            for (; i < c.count; i++) p[i] += (uint32_t)c.base_vertex;
         }
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_ebo[g_ring]);
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, g_rebased_indices.size() * 4, g_rebased_indices.data(), GL_STREAM_DRAW);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, b.indices.size() * 4, b.indices.data(), GL_STREAM_DRAW);
     }
     glBindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
     glViewport(0, 0, EFB_W, EFB_H);

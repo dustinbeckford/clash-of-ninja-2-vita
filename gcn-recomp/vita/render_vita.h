@@ -3,8 +3,9 @@
 
 namespace gx {
 
-struct VitaRenderStats { uint32_t draws = 0, copies = 0, textures = 0, programs = 0; double compile_ms = 0; };
+struct VitaRenderStats { uint32_t draws = 0, copies = 0, textures = 0, programs = 0, kept = 0; double compile_ms = 0; };
 
+const VitaRenderStats& render_vita_peek_stats();
 void render_vita_init();
 // Shows startup status until the first game frame reaches the display.
 void render_vita_show_status(const char* phase, uint32_t progress, uint32_t shaders, uint32_t batches, uint32_t seconds);

@@ -54,6 +54,51 @@ static void on_fault(const void* fault_addr, int code) {
     plat_exit_now(1);
 }
 
+// GCN_BATCHHASH=<file>: a line per batch with hashes of its vertices, indices and new
+// textures, for telling whether two runs drew the same frames.
+static void hash_batch(const gx::Batch& b) {
+    static FILE* f = getenv("GCN_BATCHHASH") ? fopen(getenv("GCN_BATCHHASH"), "w") : nullptr;
+    if (!f) return;
+    auto mix = [](uint64_t h, const void* p, size_t n) {
+        const uint8_t* q = (const uint8_t*)p;
+        for (; n >= 8; n -= 8, q += 8) { uint64_t w; memcpy(&w, q, 8); h = (h ^ w) * 0x9E3779B97F4A7C15ull; h ^= h >> 29; }
+        for (; n; n--, q++) h = (h ^ *q) * 0x100000001B3ull;
+        return h;
+    };
+    uint64_t t = 1;
+    for (auto& x : b.new_textures) t = mix(t, &x->hash, 8);
+    static uint32_t n;
+    // GCN_BATCHHASH_FLAT=1: what each corner of each triangle draws, whichever vertex holds it.
+    static const bool flat = getenv("GCN_BATCHHASH_FLAT") != nullptr;
+    if (flat) {
+        uint64_t h = 1, corners = 0;
+        for (const auto& c : b.cmds) {
+            if (c.type != gx::CmdType::Draw) continue;
+            const uint32_t stride = gx::packed_stride(gx::draw_ntex(b.states[c.state]));
+            h = mix(h, &c.state, 4);
+            for (uint32_t i = 0; i < c.count; i++, corners++) h = mix(h, b.packed.data() + (size_t)((int64_t)b.indices[c.first + i] + c.base_vertex) * stride, stride);
+        }
+        fprintf(f, "%u %zu %llu %zu %016llx %016llx 0\n", n++, b.cmds.size(), (unsigned long long)corners, b.new_textures.size(), (unsigned long long)h, (unsigned long long)t);
+        return;
+    }
+    fprintf(f, "%u %zu %zu %zu %016llx %016llx %016llx\n", n++, b.cmds.size(), b.packed.size(), b.new_textures.size(),
+            (unsigned long long)mix(1, b.packed.data(), b.packed.size()),
+            (unsigned long long)mix(1, b.indices.data(), b.indices.size() * 4), (unsigned long long)t);
+}
+
+// GCN_BATCHSTAT=<n>: every n batches, what the renderer is given in one of them.
+static void stat_batch(const gx::Batch& b) {
+    static const int every = getenv("GCN_BATCHSTAT") ? atoi(getenv("GCN_BATCHSTAT")) : 0;
+    static uint32_t n;
+    if (!every || n++ % every) return;
+    size_t draws = 0, changes = 0;
+    uint32_t last = ~0u;
+    for (const auto& c : b.cmds)
+        if (c.type == gx::CmdType::Draw) { draws++; changes += c.state != last; last = c.state; }
+    fprintf(stderr, "[batch] %u: draws %zu, state changes %zu, states %zu, vertices %u, indices %zu, textures %zu\n", n - 1,
+            draws, changes, b.states.size(), b.vert_count, b.indices.size(), b.new_textures.size());
+}
+
 int main(int argc, char** argv) {
     std::string iso = GCN_DEFAULT_ISO;
     int seconds = 30;
@@ -123,6 +168,8 @@ int main(int argc, char** argv) {
 
         if (auto b = gx::take_batch(5)) {
             if (g_batch_hook) g_batch_hook(*b);
+            hash_batch(*b);
+            stat_batch(*b);
             verts += b->verts.size();
             draws += b->cmds.size();
         }
@@ -140,7 +187,7 @@ int main(int argc, char** argv) {
 
         if (since_mark >= 1.0) {
             const uint32_t frames = gx::g_frames_submitted.load();
-            const uint64_t edges = g_vcount;
+            const uint64_t edges = clock_edges();
             printf("  %4.0fs   %8.1f   %7.0fk   %7.0f   %8.0fk%s\n", elapsed,
                    (frames - frames_at_mark) / since_mark,
                    (verts - verts_at_mark) / since_mark / 1000.0,

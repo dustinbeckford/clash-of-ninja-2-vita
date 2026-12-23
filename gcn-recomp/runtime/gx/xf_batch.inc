@@ -229,16 +229,35 @@ static inline void transform4(const InVertex* const v[4], uint32_t n, uint8_t* d
     }
 }
 
-static void transform_packed(const InVertex* in, uint32_t count, uint8_t* dst, uint32_t stride, bool has_nrm) {
+static inline bool same8(const uint8_t* a, const uint8_t* b) {
+    uint32_t x[2], y[2];
+    memcpy(x, a, 8);
+    memcpy(y, b, 8);
+    return x[0] == y[0] && x[1] == y[1];
+}
+
+static void transform_packed(const InSlot* in0, uint32_t slots, uint32_t count, uint8_t* dst, uint32_t stride, bool has_nrm) {
     const uint32_t npack = (stride - 20) / 12;
     uint8_t* const first = dst;
+    auto in = [&](size_t i) -> const InVertex& { return in_at(in0, slots, i); };
     for (uint32_t i = 0; i < count;) {
         // A run of up to four under the same matrices; a short one repeats its last vertex.
-        const InVertex* v[4] = {&in[i], &in[i], &in[i], &in[i]};
+        const InVertex* v[4] = {&in(i), &in(i), &in(i), &in(i)};
+#ifdef __vita__
+        // A vertex is far enough from the next that the core's own prefetcher never sees a
+        // run: ask for the ones after this group, and for where they go.
+        for (uint32_t k = i + 8; k < i + 12 && k < count; k++) {
+            const char* q = (const char*)&in(k);
+            __builtin_prefetch(q);
+            __builtin_prefetch(q + 32);
+            if (slots != kInHot) __builtin_prefetch(q + 64);
+        }
+        for (uint32_t k = 0; k < 4 * stride; k += 32) __builtin_prefetch(dst + 8 * stride + k, 1);
+#endif
         uint32_t n = 1;
-        while (n < 4 && i + n < count && in[i + n].pnmtx == in[i].pnmtx &&
-               !memcmp(in[i + n].texmtx, in[i].texmtx, sizeof in[i].texmtx)) {
-            for (uint32_t k = n; k < 4; k++) v[k] = &in[i + n];
+        while (n < 4 && i + n < count && in(i + n).pnmtx == in(i).pnmtx &&
+               same8(in(i + n).texmtx, in(i).texmtx)) {
+            for (uint32_t k = n; k < 4; k++) v[k] = &in(i + n);
             n++;
         }
         transform4(v, n, dst, stride, npack, has_nrm);
@@ -251,7 +270,7 @@ static void transform_packed(const InVertex* in, uint32_t count, uint8_t* dst, u
     static std::atomic<int> shown{0};
     for (uint32_t i = 0; i < count; i++) {
         GpuVertex r, g;
-        transform_vertex(in[i], r, has_nrm);
+        transform_vertex(in(i), r, has_nrm);
         memcpy(&g, &r, sizeof g);
         memcpy(&g, first + i * stride, stride);
         bool ok = true;

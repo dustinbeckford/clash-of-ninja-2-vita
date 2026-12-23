@@ -1,5 +1,6 @@
 // GX (Flipper graphics) command processing: shared state definitions.
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -83,6 +84,7 @@ enum class Stall { FeFull, Finish, Token, XfFull, RenderFull, Count };
 bool stalls_on();
 uint32_t frames_taken();   // frames the renderer has taken off its queue
 void stall_add(Stall s, uint64_t us);
+extern std::atomic<uint64_t> g_stall_total[5];
 // Times a wait when GCN_STALLS is set.
 struct StallTimer {
     Stall s;

@@ -195,14 +195,16 @@ extern "C" void hle_trap(CPU* c, uint32_t pc, uint32_t inst) {
 //     call: the target itself ends in the first idiom, which brings control back here, and
 //     the RET after this call then returns to RealMode's caller -- which is where the
 //     target's own rfi was aiming.
+void msr_written(uint32_t msr);   // threads.cpp
 extern "C" void hle_rfi(CPU* c, uint32_t pc) {
     const uint32_t target = c->spr[26], msr = c->spr[27];
     c->msr = msr;
+    msr_written(msr);
     if (target == c->lr) return;
     call_indirect(c, target | 0x80000000u);
 }
 
-extern "C" void hle_mtmsr(CPU* c, uint32_t v) { c->msr = v; }
+extern "C" void hle_mtmsr(CPU* c, uint32_t v) { c->msr = v; msr_written(v); }
 extern "C" void hle_set_fpscr(CPU* c, uint32_t v) {
     c->fpscr = v;
     c->fprf_pending = 0;  // an explicit write supersedes the last result's class
@@ -344,6 +346,7 @@ static inline double dequant(uint32_t type, int scale, uint32_t ea, int idx) {
 }
 
 extern "C" void psq_load_quantised(CPU* c, uint32_t ea, int frd, int w, int gqr) {
+    if (gqr == 0) { static bool said; if (!said) { said = true; fprintf(stderr, "[gqr0] load with GQR0=%08X\n", c->gqr[0]); } }
     uint32_t g = c->gqr[gqr];
     uint32_t type = (g >> 16) & 7;
     int scale = (int)((g >> 24) & 0x3F);
@@ -367,6 +370,7 @@ static inline void quant_store(uint32_t type, int scale, uint32_t ea, int idx, d
 }
 
 extern "C" void psq_store_quantised(CPU* c, uint32_t ea, int frs, int w, int gqr) {
+    if (gqr == 0) { static bool said; if (!said) { said = true; fprintf(stderr, "[gqr0] store with GQR0=%08X\n", c->gqr[0]); } }
     uint32_t g = c->gqr[gqr];
     uint32_t type = g & 7;
     int scale = (int)((g >> 8) & 0x3F);
@@ -405,8 +409,36 @@ static double g_time_scale = 1.0;
 static constexpr uint64_t kTicksPerEdge = 2;
 static uint64_t g_ticks_per_edge = kTicksPerEdge;
 static bool g_virtual_clock = true;
-volatile uint64_t g_vcount;
-volatile uint64_t g_vlimit = UINT64_MAX;
+// The count is g_vcount_base + g_vclock.count, the limit in g_vclock is relative to the same
+// base and clamped to 32 bits: a poll that finds nothing due is harmless. Only the guest's
+// thread moves the base; g_vcount_seq is odd while it does, for readers on other threads.
+static constexpr uint32_t kLimitMax = 0xC0000000u, kFoldAt = 0x80000000u;
+GuestClock g_vclock = {0, kLimitMax};
+static std::atomic<uint64_t> g_vcount_base{0};
+static std::atomic<uint32_t> g_vcount_seq{0};
+static std::atomic<uint64_t> g_vlimit_full{UINT64_MAX};
+uint64_t clock_edges() {
+    for (;;) {
+        const uint32_t q = g_vcount_seq.load(std::memory_order_acquire);
+        const uint64_t n = g_vcount_base.load(std::memory_order_acquire) + g_vclock.count;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (!(q & 1) && q == g_vcount_seq.load(std::memory_order_relaxed)) return n;
+    }
+}
+static void set_limit(uint64_t limit) {
+    g_vlimit_full = limit;
+    const uint64_t base = g_vcount_base.load(std::memory_order_relaxed);
+    g_vclock.limit = limit <= base ? 0 : (uint32_t)std::min<uint64_t>(limit - base, kLimitMax);
+}
+// The guest's thread only, and followed by a set_limit.
+static void add_edges(uint64_t edges) { g_vcount_base += edges; }
+static void fold_count() {
+    if (g_vclock.count < kFoldAt) return;
+    g_vcount_seq.fetch_add(1);
+    g_vcount_base += g_vclock.count;
+    g_vclock.count = 0;
+    g_vcount_seq.fetch_add(1);
+}
 static int64_t g_pace_offset_ns;  // virtual time the host gave up on catching up with
 // The clock's base: virtual time is g_vbase_ticks plus the edges since g_vbase_count at
 // the current rate. A change of rate (clock_set_cpu_scale) moves the base to the present
@@ -421,11 +453,11 @@ static uint64_t g_vbase_ticks, g_vbase_count;
 bool clock_is_virtual() { return g_virtual_clock; }
 void clock_set_scale(double s) { g_time_scale = s; }
 double clock_scale() { return g_time_scale; }
-static inline uint64_t virtual_ticks() { return g_vbase_ticks + (g_vcount - g_vbase_count) * g_ticks_per_edge; }
+static inline uint64_t virtual_ticks() { return g_vbase_ticks + (clock_edges() - g_vbase_count) * g_ticks_per_edge; }
 void clock_set_cpu_scale(double s) {
     if (s <= 0) return;
     g_vbase_ticks = virtual_ticks();
-    g_vbase_count = g_vcount;
+    g_vbase_count = clock_edges();
     g_ticks_per_edge = std::max<uint64_t>(1, (uint64_t)((double)kTicksPerEdge / s + 0.5));
     clock_update_limit();  // the pending limit was counted at the old rate
 }
@@ -447,12 +479,40 @@ uint64_t host_ns() {
     return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(d).count();
 }
 
-uint64_t now_ticks() {
-    if (g_virtual_clock) return virtual_ticks();
-    return (uint64_t)((double)host_ns() * (TB_FREQ / 1e9) * (g_time_scale > 0 ? g_time_scale : 1.0));
+// GCN_CLOCK_SWITCH=<frame>:<scale>: from that frame on, the host's clock from the virtual
+// one's present, running `scale` times as fast -- a host that much slower, to the game. For
+// trying in a fight what only a slow host on the host clock does (threads.cpp).
+static uint64_t g_host_base_ticks;
+static uint64_t host_ticks();
+void clock_switch_to_host(double scale) {
+    g_host_base_ticks = virtual_ticks();
+    g_t0 = std::chrono::steady_clock::now();
+    g_time_scale = scale;
+    g_virtual_clock = false;
+    g_vclock.limit = 0;
 }
 
-void irq_request() { g_vlimit = 0; }
+// The host clock as the ticker thread last read it (threads.cpp), every fifth of a
+// millisecond; 0 until it runs. A reading is a system call of 6 us on the Vita, and the guest
+// takes a thousand a frame: polls, interrupts, the time base. A guest that spins on the time
+// base sees it stand still for up to that fifth, and then move on.
+static std::atomic<uint64_t> g_ticker_ticks{0};
+uint64_t now_ticks() {
+    if (g_virtual_clock) return virtual_ticks();
+    if (const uint64_t t = g_ticker_ticks.load(std::memory_order_relaxed)) return t;
+    return host_ticks();
+}
+uint64_t clock_publish_host() {
+    const uint64_t t = host_ticks();
+    static const bool exact = getenv("GCN_CLOCK_EXACT") != nullptr;
+    if (!exact) g_ticker_ticks.store(t, std::memory_order_relaxed);
+    return t;
+}
+static uint64_t host_ticks() {
+    return g_host_base_ticks + (uint64_t)((double)host_ns() * (TB_FREQ / 1e9) * (g_time_scale > 0 ? g_time_scale : 1.0));
+}
+
+void irq_request() { g_vclock.limit = 0; }
 
 // The guest has nothing to run until the next event. On the virtual clock that event is
 // a known count away, so jump straight to it; the spin's iterations would have been
@@ -461,9 +521,9 @@ static uint64_t g_vskipped;
 static uint64_t g_jumps, g_jump_edges;   // the clock's catch-up jumps; see clock_pace
 extern "C" void idle_hint(CPU* c) {
     if (g_virtual_clock) {
-        uint64_t limit = g_vlimit, cur = g_vcount;
-        if (limit != UINT64_MAX && cur < limit) { g_vskipped += limit - cur; g_vcount = limit; }
-        else g_vcount = cur + 1;
+        const uint64_t limit = g_vclock.limit ? g_vlimit_full.load() : 0, cur = clock_edges();
+        if (limit != UINT64_MAX && cur < limit) { g_vskipped += limit - cur; add_edges(limit - cur); }
+        else add_edges(1);
     } else {
         plat_sleep_ns(100000);
     }
@@ -474,13 +534,13 @@ extern std::atomic<uint64_t> g_dec_deadline;
 extern std::atomic<uint64_t> g_next_event_at;
 
 void clock_update_limit() {
-    if (!g_virtual_clock) { g_vlimit = UINT64_MAX; return; }  // the ticker asks for polls
+    if (!g_virtual_clock) { set_limit(UINT64_MAX); return; }  // the ticker asks for polls
     uint64_t at = std::min(g_next_event_at.load(), g_dec_deadline.load());
     uint64_t limit = at == UINT64_MAX ? UINT64_MAX
                    : at <= g_vbase_ticks ? g_vbase_count
                    : g_vbase_count + (at - g_vbase_ticks + g_ticks_per_edge - 1) / g_ticks_per_edge;
     // A replay's next recorded jump is made from a poll at its count (clock_pace).
-    g_vlimit = std::min(limit, input_replay_next_jump_at());
+    set_limit(std::min(limit, input_replay_next_jump_at()));
 }
 
 uint32_t gx_frames_submitted();
@@ -497,7 +557,7 @@ static void clock_log() {
     if (vt < next_at) return;
     next_at = vt + TB_FREQ;
     const uint64_t audio = g_aid_frames_delivered;
-    uint64_t edges = g_vcount - g_vskipped, frames = gx_frames_submitted(), host = host_ns();
+    uint64_t edges = clock_edges() - g_vskipped, frames = gx_frames_submitted(), host = host_ns();
     fprintf(stderr, "[clock] virtual %6.1fs host %6.1fs  frames %u (+%u)  work edges/frame %.0fk (%.0f%% of a field)  jumps %u (%.0f ms)\n",
             (double)vt / TB_FREQ, (double)host / 1e9, (unsigned)frames, (unsigned)(frames - last_frames),
             frames > last_frames ? (double)(edges - last_edges) / (frames - last_frames) / 1000.0 : 0.0,
@@ -527,7 +587,7 @@ static constexpr int64_t kCatchupNs = 4000000;
 static constexpr int64_t kForgiveNs = 100000000;
 
 static void clock_jump(uint64_t edges) {
-    g_vcount += edges;
+    add_edges(edges);
     g_vskipped += edges;
     g_jumps++;
     g_jump_edges += edges;
@@ -538,9 +598,10 @@ static void clock_jump(uint64_t edges) {
 // caught up (above) or, under GCN_CATCHUP=0 or in a replay with no jump recorded here,
 // forgiven: the game then slows down instead of fast-forwarding later.
 void clock_pace() {
+    fold_count();
     clock_log();
     if (!g_virtual_clock) return;
-    if (const uint64_t edges = input_replay_take_jump(g_vcount)) clock_jump(edges);
+    if (const uint64_t edges = input_replay_take_jump(clock_edges())) clock_jump(edges);
     if (g_time_scale <= 0) return;
     int64_t virt_ns = (int64_t)((double)now_ticks() * (1e9 / TB_FREQ) / g_time_scale);
     int64_t ahead = virt_ns - (int64_t)host_ns() - g_pace_offset_ns;
@@ -552,7 +613,7 @@ void clock_pace() {
     } else if (ahead < -kCatchupNs && g_catchup && !input_replay_active()) {
         const double ticks = (double)-ahead * (TB_FREQ / 1e9) * g_time_scale;
         const uint64_t edges = (uint64_t)((ticks + g_ticks_per_edge - 1) / g_ticks_per_edge);
-        input_log_jump(g_vcount, edges);
+        input_log_jump(clock_edges(), edges);
         clock_jump(edges);
     }
 }

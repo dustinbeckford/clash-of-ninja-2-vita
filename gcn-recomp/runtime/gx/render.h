@@ -215,6 +215,7 @@ struct Batch {
     // repeating vertices, which would nearly double the buffer -- and this buffer is
     // uploaded and fetched for every pass of every frame.
     std::vector<GpuVertex> verts;
+    uint32_t vert_count = 0;   // how many the draws refer to, also where `verts` is not kept
     // The same vertices as the GPU takes them. A GpuVertex has room for eight texture
     // coordinates, and a draw uses about two: uploading `verts` as it is sent a frame of a
     // hundred thousand vertices as twelve megabytes, two thirds of them unused, and the
@@ -290,6 +291,8 @@ void set_draw_tag(uint8_t tag);
 
 // Frame pacing / stats
 extern std::atomic<uint32_t> g_frames_submitted;
+// The frame the game last read its disc in: see finish_overlaps in fifo.cpp.
+extern std::atomic<uint32_t> g_disc_read_frame;
 
 // Called on the guest thread at the end of every submitted frame, with the count above: the
 // game's own per-frame work on its state, which is consistent there -- the guest is between

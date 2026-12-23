@@ -96,6 +96,13 @@ def psq(kind):
     def fn(a):
         _, ea, r, w, q = a
         w = int(w)
+        # GQR0 is the SDK's plain-float format: its start-up code clears it and nothing in
+        # the game sets it to anything else (psq_load_quantised says so if one ever does).
+        if int(q) == 0:
+            if kind == 'load':
+                return (f'{{ const uint32_t ea_ = {ea}; c->f[{r}].d = LDF32(ea_); ' +
+                        (f'c->ps1[{r}] = 1.0;' if w else f'c->ps1[{r}] = LDF32(ea_ + 4);') + ' }')
+            return f'{{ const uint32_t ea_ = {ea}; STF32(ea_, c->f[{r}].d);' + ('' if w else f' STF32(ea_ + 4, c->ps1[{r}]);') + ' }'
         if kind == 'load':
             fast = f'c->f[{r}].d = LDF32(ea_); ' + (f'c->ps1[{r}] = 1.0;' if w else f'c->ps1[{r}] = LDF32(ea_ + 4);')
             return (f'{{ const uint32_t ea_ = {ea}; if (LIKELY(((c->gqr[{q}] >> 16) & 7) < 4)) {{ {fast} }} '
@@ -104,6 +111,57 @@ def psq(kind):
         return (f'{{ const uint32_t ea_ = {ea}; if (LIKELY((c->gqr[{q}] & 7) < 4)) {{ {fast} }} '
                 f'else {{ @SPILL<{r}> psq_store_quantised(@C, ea_, {r}, {w}, {q}); }} }}')
     return fn
+
+
+ACCESS = re.compile(r'\b(LD|ST)(8|16|S16|32|F32|64)\(')
+BASED = re.compile(r'^\(?(r\d+_)(?: \+ \(uint32_t\)(-?\d+)\))?$')
+
+
+def based(s):
+    """Accesses at a register plus a constant, as accesses at a base and an offset: the test
+    for a hardware register and the mask are then the base's alone, and the compiler makes
+    them once for a run of accesses to one object. The stack and the two small-data areas are
+    memory without a test."""
+    at = {}
+    if len(re.findall(r'uint32_t ea = ', s)) == 1:
+        m = re.search(r'uint32_t ea = ([^;]*);', s)
+        b = BASED.match(m[1])
+        if b:
+            at['ea'] = (b[1], int(b[2] or 0), m.end())
+    if len(re.findall(r'uint32_t ea_ = ', s)) == 1:
+        m = re.search(r'uint32_t ea_ = ([^;]*);', s)
+        b = BASED.match(m[1])
+        if m[1] in at:
+            at['ea_'] = at[m[1]]
+        elif b:
+            at['ea_'] = (b[1], int(b[2] or 0), m.end())
+    pos = 0
+    while True:
+        m = ACCESS.search(s, pos)
+        if not m:
+            return s
+        a, e = args_at(s, m.end() - 1)
+        pos = m.end()
+        b = BASED.match(a[0])
+        if b:
+            reg, off = b[1], int(b[2] or 0)
+        else:
+            x = re.match(r'^(ea_?)(?: \+ (\d+))?$', a[0])
+            if not x or x[1] not in at:
+                continue
+            reg, off, since = at[x[1]]
+            if re.search(r'\b' + reg + r' [-+*|&^]?=(?!=)', s[since:m.start()]):
+                continue
+            off += int(x[2] or 0)
+        kind = m[1] + ('R' if reg in ('r1_', 'r2_', 'r13_') else 'O') + m[2]
+        new = f'{kind}({reg}, {off}' + ''.join(', ' + v for v in a[1:]) + ')'
+        s = s[:m.start()] + new + s[e:]
+        pos = m.start() + len(kind) + 1
+
+
+FIGHT_LOOPS = {'fn_8006A310', 'fn_8006A4EC', 'fn_8006A6D0'}
+REVERB = {'fn_8014AE60': 'native_reverb', 'fn_8014ACD0': 'native_cross', 'fn_8014B44C': 'native_echo'}   # gcn-recomp/runtime/reverb_native.cpp; built on every machine
+NATIVE = {'fn_800FBBE8': 'native_mtx_concat(c); return;', 'fn_800FBDFC': 'native_mtx_inv_xpose(c); return;'}
 
 
 class Line:
@@ -128,6 +186,8 @@ def analyse(raw):
     # this rounds once, as the fused instruction does.
     if 'fma(' in s and '(float)' in s:
         s = re.sub(r'\bfma\(', 'MADD(', s)
+    # The class of a result, which the FPSCR reports: this game only ever saves and restores it.
+    s = re.sub(r' ?c->fprf_v = v0?; c->fprf_pending = [12];', '', s)
     s = replace_call(s, 'SET_CRB', set_crb)
     s = replace_call(s, 'CRB', crb)
     s = replace_call(s, 'SET_CR0', lambda a: f'c->cr[0] = CMPS((int32_t)({", ".join(a)}), 0)')
@@ -247,9 +307,10 @@ def optimise(name, body, mods):
         if L.barrier:
             used |= dirty
         s = REG.sub(lambda m: loc(reg_of(m)), s)
+        s = based(s)
         s = TAIL.sub(lambda m: f'{{ {spill(dirty)}{m[1].replace("(c", "(@C")} @RETURN }}', s)
         s = CALL.sub(lambda m: f'{{ {spill(dirty)}{m[0].replace("(c", "(@C")} {fill(refill)}}}', s)
-        s = s.replace('IRQ_CHECK();', f'if (UNLIKELY(++g_vcount >= g_vlimit)) {{ {spill(dirty)}irq_poll(@C); }}')
+        s = s.replace('IRQ_CHECK();', f'if (UNLIKELY(++g_vclock.count >= g_vclock.limit)) {{ {spill(dirty)}irq_poll(@C); }}')
         s = s.replace('IDLE_CHECK();', f'{{ {spill(dirty)}idle_hint(@C); }}')
         s = s.replace('RET();', f'{{ {spill(dirty)}@RETURN }}')
         s = re.sub(r'@FILL<(\d+)>', lambda m: fill({'f' + m[1], 'p' + m[1]}), s)
@@ -312,6 +373,9 @@ def main():
                     mods[k] |= mods[c]
                     changed = True
 
+    # Where each function a fight runs should lie (order_gen.py).
+    f = pathlib.Path('game/order.txt')
+    order = {n: i for i, n in enumerate(f.read_text().split())} if f.exists() else {}
     done = 0
     for name, items in parts.items():
         out, first = [], True
@@ -319,14 +383,24 @@ def main():
             if isinstance(it, str):
                 out.append(it)
                 if first and it.startswith('#include'):
+                    out.insert(len(out) - 1, '#define GCN_GENERATED 1')
+                    out.append('#include "mtx_native.h"')
+                    out.append('extern uint32_t catchup_limit(uint32_t);')
+                    out += ['#ifdef __vita__', '#define GCN_AT(n) __attribute__((section(".text.sorted." n)))', '#else', '#define GCN_AT(n)', '#endif']
                     out.append('#define MADD(a, c, b) ((a) * (c) + (b))')
                     first = False
                 continue
             fn, head, body = it
-            out.append(head)
+            out.append(f'GCN_AT("{order[fn]:04d}") {head}' if fn in order else head)
+            if fn in FIGHT_LOOPS:   # GCN_MAX_CATCHUP: see catchup_limit in reverb_native.cpp
+                body = [x for l in body for x in ((l, '\tc->r[3] = catchup_limit(c->r[3]);') if re.search(r'\bfn_8016702C\(c\);', l) else (l,))]
             if fn in plain:
                 out += body
             else:
+                if fn in REVERB:
+                    out.append(f'\textern int g_reverb_native, {REVERB[fn]}(CPU*); if (g_reverb_native && {REVERB[fn]}(c)) return;')
+                if fn in NATIVE:
+                    out += ['#ifdef GCN_NATIVE_MTX', '\t' + NATIVE[fn], '#endif']
                 out += optimise(fn, body, mods)
                 done += 1
             out.append('}')

@@ -2,9 +2,9 @@
 
 An early PS Vita port of the static recompilation of *Naruto: Clash of Ninja 2* (GameCube, USA).
 
-**Status: experimental, and not yet tested on a Vita.** It builds a VPK. The game code and the
-CPU side of the graphics were checked on a PC only. The Vita graphics, sound, controls and speed
-are untested, and it is expected to run well below full speed.
+**Status: experimental.** It starts and runs on a real Vita. Title screens reach about 50 fps. Fights run at
+about 4 to 7 fps, depending on how much is on screen, so they are not really playable yet. The newest change
+(faster texture decoding) has not been measured on a Vita.
 
 There is no VPK to download: it would contain the game's code. You build your own from your own
 disc, and the game then reads its data from your own disc image.

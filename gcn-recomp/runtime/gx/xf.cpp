@@ -1,5 +1,6 @@
 // GX front end (runs on the guest thread): vertex decoding, XF (transform, lighting,
 // texgen) on the CPU, primitive assembly, pixel-state snapshots and EFB copies.
+#include <cstddef>
 #include "../runtime.h"
 #include "../platform.h"
 #include "gx.h"
@@ -16,6 +17,8 @@
 #include <thread>
 #include <unordered_set>
 
+#include <atomic>
+std::atomic<uint64_t> g_xf_wall_us{0};   // spent transforming, for the Vita overlay
 namespace gx {
 
 std::atomic<uint32_t> g_frames_submitted{0};
@@ -133,7 +136,7 @@ static std::vector<Batch>& pool() { static auto* p = new std::vector<Batch>; ret
 // of the largest frame it held: on the Vita's 192 MB heap a dozen of them ran it out.
 #ifdef __vita__
 static constexpr size_t kMaxPooled = 3;
-static constexpr size_t kMaxPooledPending = 1;
+static constexpr size_t kMaxPooledPending = 2;
 #else
 static constexpr size_t kMaxPooled = 12;
 static constexpr size_t kMaxPooledPending = 4;
@@ -179,6 +182,19 @@ static Batch& batch() {
         memcpy(g_batch->view_turn, g_view_turn, sizeof(g_view_turn));
     }
     return *g_batch;
+}
+
+// Whether Batch::verts is filled. The Vita's renderer draws from Batch::packed alone, and
+// 116 bytes a vertex for each frame in flight is memory it does not have. GCN_NO_VERTS=1
+// does without it elsewhere, for testing.
+static bool xf_sync();
+static bool keep_verts() {
+#ifdef __vita__
+    static const bool keep = xf_sync();
+#else
+    static const bool keep = !getenv("GCN_NO_VERTS") || xf_sync();
+#endif
+    return keep;
 }
 
 // set_view_turn, where the command stream has got to it (fifo.cpp): into the batch being
@@ -250,11 +266,19 @@ static inline float xfr_f(uint32_t reg) {
 // Each region's snapshot is indexed from the region's first word.
 // A region's snapshot is a page table: one offset into the frame's snapshot words per
 // sixteen-word block, each block copied only when it changed (see State::xf_block_gen).
+// The transform's per-draw tables, one set for each thread that shares a frame. The Vita has
+// one such thread (transform_pending), and its thread_local is a library call that walks a
+// list on every access, so there they are plain variables.
+#ifdef __vita__
+#define XF_LOCAL
+#else
+#define XF_LOCAL thread_local
+#endif
 struct XfView {
     const uint32_t* base;
     const uint32_t* pt[XF_REGIONS];
 };
-static thread_local XfView t_xf;
+static XF_LOCAL XfView t_xf;
 static inline uint32_t tw(XfRegion region, uint32_t i) {
     return t_xf.base[t_xf.pt[region][i >> 4] + (i & 15)];
 }
@@ -303,12 +327,24 @@ struct InVertex {
     InVertex() {}
     uint32_t pos_idx;             // the position's array index, for GCN_VTXLOG
     float pos[3];
-    float nrm[3], bin[3], tan[3];
+    float nrm[3];
     uint32_t col[2];
-    float tex[8][2];
     uint8_t pnmtx;
     uint8_t texmtx[8];
+    // What nearly every draw uses ends with tex[1], 64 bytes in. The rest is written only
+    // for a draw whose texgens read it (see decode_needs), so that a slow memory is not
+    // given a hundred thousand vertices' worth of unused fields a frame.
+    float tex[8][2];
+    float bin[3], tan[3];
+    float tail;                   // the four-wide loads read one float past tan
 };
+// Decoded vertices are kept at a stride of their draw's: the first 64 bytes alone where the
+// draw's texgens read nothing after them, which on a slow memory is most of what handing a
+// frame from one core to another costs.
+struct InSlot { InSlot() {} uint32_t w[4]; };
+static constexpr uint32_t kInHot = 4, kInFull = (sizeof(InVertex) + sizeof(InSlot) - 1) / sizeof(InSlot);
+static_assert(offsetof(InVertex, tex) == 48);
+static inline const InVertex& in_at(const InSlot* in, uint32_t slots, size_t i) { return *(const InVertex*)(in + i * slots); }
 
 // Reads `N` components of one format into floats, exactly as read_comp would, one
 // specialisation per format and count. Which one an attribute uses is fixed by the vertex
@@ -354,6 +390,7 @@ struct Layout {
     CompReader pos_rd, nrm_rd, tex_rd[8];
     uint32_t pos_size, nrm_csz, col_size[2], tex_size[8];
     uint32_t tex_used;            // bit t: texcoord t present
+    uint32_t vsize;               // bytes of one vertex in the command stream
 };
 
 static Layout make_layout(int vat) {
@@ -394,6 +431,11 @@ static Layout make_layout(int vat) {
         L.tex_size[i] = L.tex_cnt[i] * comp_size(L.tex_fmt[i]);
         if (L.tex_desc[i]) L.tex_used |= 1u << i;
     }
+    auto bytes = [](uint32_t desc, uint32_t direct) { return desc == 0 ? 0u : desc == 1 ? direct : desc - 1; };
+    L.vsize = L.pnmtx + __builtin_popcount(L.texmtx) + bytes(L.pos_desc, L.pos_size) +
+              (L.nbt && L.idx3 && L.nrm_desc > 1 ? 3 : 1) * bytes(L.nrm_desc, (L.nbt ? 9 : 3) * L.nrm_csz) +
+              bytes(L.col_desc[0], L.col_size[0]) + bytes(L.col_desc[1], L.col_size[1]);
+    for (int i = 0; i < 8; i++) L.vsize += bytes(L.tex_desc[i], L.tex_size[i]);
     return L;
 }
 
@@ -415,7 +457,7 @@ static const Layout& layout_for(int vat) {
 }
 
 // Resolve an attribute pointer: direct data or indexed array element.
-static const uint8_t* attr_ptr(const uint8_t*& p, uint32_t desc, int array, uint32_t direct_size, uint32_t* idx_out = nullptr) {
+static inline __attribute__((always_inline)) const uint8_t* attr_ptr(const uint8_t*& p, uint32_t desc, int array, uint32_t direct_size, uint32_t* idx_out = nullptr) {
     if (desc == 1) { const uint8_t* r = p; p += direct_size; if (idx_out) *idx_out = ~0u; return r; }
     uint32_t idx;
     if (desc == 2) idx = *p++;
@@ -440,7 +482,37 @@ static uint8_t g_defpnmtx, g_deftex[8];
 // of the front end's time in a scene of skinned models.
 static float g_last_nrm[3] = {0, 0, 1}, g_last_bin[3] = {0, 0, 0}, g_last_tan[3] = {0, 0, 0};
 
-static void decode_vertex(const Layout& L, const uint8_t*& p, InVertex& v) {
+// The texcoords (bit t) and the tangents (bit 8) that the current texgens read: the rest
+// of a vertex's are not worth decoding. From the same registers as load_xf_plan.
+static uint32_t decode_needs() {
+    static uint32_t gen, needs;
+    static bool valid;
+    if (valid && gen == g_state.xf_gen[XF_REGS]) return needs;
+    valid = true;
+    gen = g_state.xf_gen[XF_REGS];
+    needs = 0;
+    const uint32_t n = g_state.xf_regs[0x3F] & 15;
+    for (uint32_t t = 0; t < n && t < 8; t++) {
+        const uint32_t info = g_state.xf_regs[0x40 + t], row = (info >> 7) & 31;
+        if (row >= 5 && row <= 12) needs |= 1u << (row - 5);
+        if (((info >> 4) & 7) == 1 || row == 3 || row == 4) needs |= 0x100;
+    }
+    return needs;
+}
+
+// 32-bit floats, which are most of what games index, are copied here rather than through
+// a call per attribute.
+static inline __attribute__((always_inline)) void read_attr(CompReader rd, uint32_t fmt, uint32_t n, const uint8_t* q, float* dst, float scale) {
+    if (fmt != 4) { rd(q, dst, scale); return; }
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t w;
+        memcpy(&w, q + 4 * i, 4);
+        w = GCN_BSWAP32(w);
+        memcpy(dst + i, &w, 4);
+    }
+}
+
+static inline __attribute__((always_inline)) void decode_vertex(const Layout& L, const uint8_t*& p, InVertex& v, uint32_t needs) {
     v.pnmtx = L.pnmtx ? *p++ : g_defpnmtx;
     memcpy(v.texmtx, g_deftex, sizeof(v.texmtx));
     if (L.texmtx)
@@ -450,12 +522,12 @@ static void decode_vertex(const Layout& L, const uint8_t*& p, InVertex& v) {
     if (L.pos_desc) {
         const uint8_t* q = attr_ptr(p, L.pos_desc, 0, L.pos_size, &v.pos_idx);
         v.pos[2] = 0.0f;
-        L.pos_rd(q, v.pos, L.pos_scale);
+        read_attr(L.pos_rd, L.pos_fmt, L.pos_cnt, q, v.pos, L.pos_scale);
     }
     // A vertex without a normal, or with a normal but no binormal and tangent, has the
     // last ones loaded: see g_last_nrm.
     if (!L.nrm_desc) memcpy(v.nrm, g_last_nrm, sizeof(v.nrm));
-    if (!L.nrm_desc || !L.nbt) { memcpy(v.bin, g_last_bin, sizeof(v.bin)); memcpy(v.tan, g_last_tan, sizeof(v.tan)); }
+    if ((needs & 0x100) && (!L.nrm_desc || !L.nbt)) { memcpy(v.bin, g_last_bin, sizeof(v.bin)); memcpy(v.tan, g_last_tan, sizeof(v.tan)); }
     if (L.nrm_desc) {
         const uint32_t csz = L.nrm_csz;
         if (L.nbt && L.idx3 && L.nrm_desc != 1) {
@@ -466,7 +538,7 @@ static void decode_vertex(const Layout& L, const uint8_t*& p, InVertex& v) {
             }
         } else {
             const uint8_t* q = attr_ptr(p, L.nrm_desc, 1, (L.nbt ? 9 : 3) * csz);
-            L.nrm_rd(q, v.nrm, L.nrm_scale);
+            read_attr(L.nrm_rd, L.nrm_fmt, 3, q, v.nrm, L.nrm_scale);
             if (L.nbt) {
                 L.nrm_rd(q + 3 * csz, v.bin, L.nrm_scale);
                 L.nrm_rd(q + 6 * csz, v.tan, L.nrm_scale);
@@ -478,12 +550,15 @@ static void decode_vertex(const Layout& L, const uint8_t*& p, InVertex& v) {
         const uint8_t* q = attr_ptr(p, L.col_desc[ci], 2 + ci, L.col_size[ci]);
         v.col[ci] = read_color(q, L.col_fmt[ci]);
     }
-    // Texcoords absent from the layout are zero; each present one is read in one call.
-    memset(v.tex, 0, sizeof(v.tex));
+    // Texcoords absent from the layout, or of one component, are zero where they are read.
+    for (uint32_t m = needs & 0xFF; m; m &= m - 1) {
+        const int t = __builtin_ctz(m);
+        v.tex[t][0] = v.tex[t][1] = 0.0f;
+    }
     for (uint32_t used = L.tex_used; used; used &= used - 1) {
         const int t = __builtin_ctz(used);
         const uint8_t* q = attr_ptr(p, L.tex_desc[t], 4 + t, L.tex_size[t]);
-        L.tex_rd[t](q, v.tex[t], L.tex_scale[t]);
+        if ((needs >> t) & 1) read_attr(L.tex_rd[t], L.tex_fmt[t], L.tex_cnt[t], q, v.tex[t], L.tex_scale[t]);
     }
 }
 
@@ -534,8 +609,8 @@ struct LightParams {
     float col[4];
     Vec3 pos, dir, cosatt, distatt, distatt_n;
 };
-static thread_local LightParams g_lights[8];
-static thread_local uint32_t g_lights_loaded;   // which of g_lights are valid for the current draw
+static XF_LOCAL LightParams g_lights[8];
+static XF_LOCAL uint32_t g_lights_loaded;   // which of g_lights are valid for the current draw
 
 static void load_light(int i) {
     const uint32_t base = i * 0x10;
@@ -599,7 +674,7 @@ struct ChanParams {
     uint32_t cctrl, actrl;
     float mat[4], amb[4];
 };
-static thread_local ChanParams g_chan[2];
+static XF_LOCAL ChanParams g_chan[2];
 
 static void load_chan(int chan) {
     ChanParams& C = g_chan[chan];
@@ -653,16 +728,21 @@ struct GenParams {
 // Whether any texgen embosses, which is the only thing that uses the transformed
 // binormal and tangent. Without one, normalising them per vertex -- two square roots
 // and six divisions -- produced values nothing read.
-static thread_local bool g_need_tangents;
-static thread_local GenParams g_gen[8];
-static thread_local uint32_t g_numcol, g_ntex;
-static thread_local bool g_dualtex;
+static XF_LOCAL bool g_need_tangents;
+static XF_LOCAL GenParams g_gen[8];
+static XF_LOCAL uint32_t g_numcol, g_ntex;
+static XF_LOCAL bool g_dualtex;
 
 // The position and normal matrices for the pnmtx last seen, so a draw whose vertices all
 // index one matrix -- every draw in this game -- reads it out of XF memory once. Reset
 // per draw, since a matrix may be loaded between draws.
-static thread_local uint32_t g_mtx_cached;
-static thread_local float g_posmtx[12], g_nrmmtx[9];
+static XF_LOCAL uint32_t g_mtx_cached;
+static XF_LOCAL const float *g_posmtx, *g_nrmmtx;
+// Every matrix pair read since the matrix memory last changed, by index: a skinned model's
+// vertices go back and forth between a handful of them.
+struct MtxPair { float pos[12], nrm[9]; };
+static XF_LOCAL MtxPair g_mtx_pairs[64];
+static XF_LOCAL uint64_t g_mtx_have;
 
 // The texture matrices the same way: a regular texgen read its twelve words through the
 // snapshot's page table for every vertex, two dependent loads each, and with two texgens
@@ -671,21 +751,28 @@ static thread_local float g_posmtx[12], g_nrmmtx[9];
 // dropped with the position matrix when the matrix memory's snapshot changes. The post
 // matrices are named by the plan rather than the vertex, so they are kept with it, and
 // dropped when the post-matrix memory's snapshot changes.
-static thread_local uint8_t g_texmtx_idx[8];    // 0xFF: nothing cached for that texgen
-static thread_local float g_texmtx[8][12];
-static thread_local uint32_t g_post_loaded;     // bit t: g_postmtx[t] holds texgen t's
-static thread_local float g_postmtx[8][12];
+static XF_LOCAL uint8_t g_texmtx_idx[8];    // 0xFF: nothing cached for that texgen
+static XF_LOCAL float g_texmtx[8][12];
+static XF_LOCAL uint32_t g_post_loaded;     // bit t: g_postmtx[t] holds texgen t's
+static XF_LOCAL float g_postmtx[8][12];
 
 static void forget_matrices() {
     g_mtx_cached = 0xFFFFFFFFu;
+    g_mtx_have = 0;
     memset(g_texmtx_idx, 0xFF, sizeof(g_texmtx_idx));
 }
 
 static void load_matrices(uint8_t pnmtx) {
-    const uint32_t m = (pnmtx & 63) * 4;
-    for (int i = 0; i < 12; i++) g_posmtx[i] = tf(XF_MTX, m + i);
-    const uint32_t n = (pnmtx & 31) * 3;
-    for (int i = 0; i < 9; i++) g_nrmmtx[i] = tf(XF_NRM, n + i);
+    MtxPair& M = g_mtx_pairs[pnmtx & 63];
+    if (!((g_mtx_have >> (pnmtx & 63)) & 1)) {
+        const uint32_t m = (pnmtx & 63) * 4;
+        for (int i = 0; i < 12; i++) M.pos[i] = tf(XF_MTX, m + i);
+        const uint32_t n = (pnmtx & 31) * 3;
+        for (int i = 0; i < 9; i++) M.nrm[i] = tf(XF_NRM, n + i);
+        g_mtx_have |= 1ull << (pnmtx & 63);
+    }
+    g_posmtx = M.pos;
+    g_nrmmtx = M.nrm;
     g_mtx_cached = pnmtx;
 }
 
@@ -748,7 +835,7 @@ static void load_xf_plan() {
 }
 
 static uint32_t g_draw_seq;  // front-end draws so far, stamped into each vertex
-static thread_local uint32_t t_draw_seq;  // the draw being transformed
+static XF_LOCAL uint32_t t_draw_seq;  // the draw being transformed
 
 static void transform_vertex(const InVertex& v, GpuVertex& o, bool has_nrm) {
     o.src_idx = v.pos_idx;
@@ -981,7 +1068,8 @@ static uint32_t snapshot_state(bool view_space) {
 // GCN_MTXLOG) also select. GCN_XF_THREADS sets how many threads share a frame (default 2).
 // ---------------------------------------------------------------------------
 struct XfDraw {
-    uint32_t first_in, first_out, count, seq;
+    uint32_t first_in, first_out, count, seq;   // first_in counts Pending::in's slots
+    uint32_t slots;              // of each vertex: kInHot or kInFull
     uint32_t snap[XF_REGIONS];   // offsets into Pending::snap
     bool has_nrm;
     uint32_t cmd;                // the Batch::cmds entry drawing it; ~0 if none
@@ -989,7 +1077,7 @@ struct XfDraw {
 };
 
 struct Pending {
-    std::vector<InVertex> in;
+    std::vector<InSlot> in;
     std::vector<XfDraw> draws;
     std::vector<uint32_t> snap;
     // Each region's latest page table, and the generation it was built at; each block's
@@ -1119,8 +1207,8 @@ static void pack_all(Batch& b) {
 // display lists are thousands of four-vertex fans -- so the plan, the cached matrices and
 // the lights are each kept until the snapshot they came from changes. Forgotten at the
 // start of each frame's share (transform_range), since snapshots are reused.
-static thread_local bool t_plan_valid;
-static thread_local uint32_t t_plan_snap[XF_REGIONS];
+static XF_LOCAL bool t_plan_valid;
+static XF_LOCAL uint32_t t_plan_snap[XF_REGIONS];
 
 // GCN_XFSTATS=1: what the transform is asked for, summed over 64 frames and printed per
 // frame -- vertices, how many carry a normal, how many have a lit colour or alpha channel,
@@ -1133,7 +1221,7 @@ static bool xfstats_on() {  // on first use: the app sets its environment after 
     static const bool on = getenv("GCN_XFSTATS") != nullptr;
     return on;
 }
-static thread_local XfStats t_stats;
+static XF_LOCAL XfStats t_stats;
 static std::mutex g_stats_mutex;
 static XfStats g_stats;
 
@@ -1205,14 +1293,14 @@ static void transform_draw(const Pending& pd, const XfDraw& d, Batch& b) {
             fresh = seen.insert(h).second;
         }
         if (fresh) {
-            const InVertex& v0 = pd.in[d.first_in];
+            const InVertex& v0 = in_at(&pd.in[d.first_in], d.slots, 0);
             // The raw colours of the first few vertices, and how many distinct alphas the
             // draw's vertices carry between them: a fade that should be smooth and comes
             // out stepped is told from its source here.
             std::unordered_set<uint32_t> alphas;
-            for (uint32_t i = 0; i < d.count; i++) alphas.insert(pd.in[d.first_in + i].col[0] & 0xFF);
+            for (uint32_t i = 0; i < d.count; i++) alphas.insert(in_at(&pd.in[d.first_in], d.slots, i).col[0] & 0xFF);
             fprintf(stderr, "[light]   raw col0:");
-            for (uint32_t i = 0; i < d.count && i < 8; i++) fprintf(stderr, " %08X", pd.in[d.first_in + i].col[0]);
+            for (uint32_t i = 0; i < d.count && i < 8; i++) fprintf(stderr, " %08X", in_at(&pd.in[d.first_in], d.slots, i).col[0]);
             // The colour arrays are read live, so they are the draw's own only under
             // GCN_XF_SYNC=1.
             fprintf(stderr, "  distinct alphas=%zu  col0 desc=%u fmt=%u col1 desc=%u fmt=%u arrays %08X/%u %08X/%u\n", alphas.size(),
@@ -1237,12 +1325,13 @@ static void transform_draw(const Pending& pd, const XfDraw& d, Batch& b) {
     t_plan_valid = true;
     memcpy(t_plan_snap, d.snap, sizeof(t_plan_snap));
     if (xfstats_on()) count_draw_stats(d);
-    const InVertex* in = pd.in.data() + d.first_in;
-    GpuVertex* out = b.verts.data() + d.first_out;
+    const InSlot* in = pd.in.data() + d.first_in;
     uint32_t stride = 0;
     uint8_t* dst = packed_dest(b, d.cmd, d.first_out, stride);
+    GpuVertex* const out = keep_verts() ? b.verts.data() + d.first_out : nullptr;
     if (!dst) {
-        for (uint32_t i = 0; i < d.count; i++) transform_vertex(in[i], out[i], d.has_nrm);
+        if (!out) return;   // nothing draws it
+        for (uint32_t i = 0; i < d.count; i++) transform_vertex(in_at(in, d.slots, i), out[i], d.has_nrm);
         return;
     }
     uint8_t* const first = dst;
@@ -1250,13 +1339,15 @@ static void transform_draw(const Pending& pd, const XfDraw& d, Batch& b) {
     // which need GCN_XF_SCALAR=1.
     static const bool scalar = getenv("GCN_XF_SCALAR") != nullptr;
     if (!scalar && !g_need_tangents) {
-        transform_packed(in, d.count, dst, stride, d.has_nrm);
+        transform_packed(in, d.slots, d.count, dst, stride, d.has_nrm);
         line_point_tex_offset(b, d.cmd, first, stride, d.count);
         return;
     }
     for (uint32_t i = 0; i < d.count; i++, dst += stride) {
-        transform_vertex(in[i], out[i], d.has_nrm);
-        memcpy(dst, &out[i], stride);
+        GpuVertex one;
+        GpuVertex& o = out ? out[i] : one;
+        transform_vertex(in_at(in, d.slots, i), o, d.has_nrm);
+        memcpy(dst, &o, stride);
     }
     line_point_tex_offset(b, d.cmd, first, stride, d.count);
 }
@@ -1316,6 +1407,9 @@ static void transform_pending(const Pending& pd, Batch& b) {
     static const int threads = [] {
         const char* e = getenv("GCN_XF_THREADS");
         const int n = e ? atoi(e) : 2;
+#ifdef __vita__
+        return 1;   // XF_LOCAL
+#endif
         return n < 1 ? 1 : n > 8 ? 8 : n;
     }();
     while ((int)g_helpers.size() < threads - 1) {
@@ -1377,9 +1471,10 @@ static void xf_worker() {
         }
         const auto t0 = std::chrono::steady_clock::now();
         transform_pending(*job.pending, *job.batch);
+        g_xf_wall_us += (uint64_t)(ms_since(t0) * 1000.0);
         if (frametime_on())
             fprintf(stderr, "[xf] %zu draws, %zu vertices transformed in %.2fms\n",
-                    job.pending->draws.size(), job.pending->in.size(), ms_since(t0));
+                    job.pending->draws.size(), job.pending->in.size() / kInHot, ms_since(t0));
         if (xfstats_on()) {
             static uint32_t frames;
             if (++frames % 64 == 0) {
@@ -1422,6 +1517,18 @@ static void submit_for_transform(std::unique_ptr<Batch> b, std::unique_ptr<Pendi
 
 static void draw_impl(const DrawCall& dc);
 
+// Whether draws carry the matrix that placed them, which only a headset's renderer uses, to
+// move them for each eye. It keeps apart draws that are otherwise one, so the Vita does
+// without; GCN_NO_DRAW_MTX=1 does the same elsewhere.
+#ifdef __vita__
+static constexpr bool draw_mtx() { return false; }
+#else
+static bool draw_mtx() {
+    static const bool on = getenv("GCN_NO_DRAW_MTX") == nullptr;
+    return on;
+}
+#endif
+
 void renderer_draw(const DrawCall& dc) {
     if (!frametime_on()) { draw_impl(dc); return; }
     const auto t0 = std::chrono::steady_clock::now();
@@ -1430,19 +1537,122 @@ void renderer_draw(const DrawCall& dc) {
     g_fe_draws++;
 }
 
+// The vertex cache. A model comes as thousands of short strips, and half the vertices they
+// name have just been named before, by the strip's own twist or by its neighbour. A vertex's
+// bytes in the command stream say all there is to it while the registers stay as they are,
+// so one seen before is drawn by its index again: it is not decoded, transformed or uploaded
+// twice. An entry holds for as long as draws go on joining one command (VtxRun); a new epoch
+// forgets them all. Off elsewhere than on the Vita unless GCN_VTX_REUSE=1 (with
+// GCN_NO_DRAW_MTX=1), so that vertex counts there stay the game's.
+#ifdef __vita__
+static constexpr bool vtx_reuse() { return true; }
+#else
+static bool vtx_reuse() {
+    static const bool on = getenv("GCN_VTX_REUSE") != nullptr && !draw_mtx() && !xf_sync() && !getenv("GCN_VTXLOG");
+    return on;
+}
+#endif
+struct VtxEntry { uint32_t epoch, idx, k[4]; };
+static constexpr uint32_t kVtxBits = 9;
+static VtxEntry g_vtx[1u << kVtxBits];
+static uint32_t g_vtx_epoch;
+struct VtxRun {
+    int vat = -1;
+    uint32_t cp_gen, xf_gen[XF_REGIONS], state, frame, out0, in0;
+    size_t cmds;
+};
+static VtxRun g_run;
+
 static void draw_impl(const DrawCall& dc) {
     if (dc.count == 0) return;
     const Layout& L = layout_for(dc.vat);
     load_decode_defaults();
     const uint8_t* p = dc.data;
+    const uint32_t needs = decode_needs();
     g_draw_seq++;
     Pending& pd = pending();
+    const uint32_t slots = (needs & ~3u) || (L.nrm_desc && L.nbt) ? kInFull : kInHot;
     const uint32_t first_in = (uint32_t)pd.in.size();
-    pd.in.resize(first_in + dc.count);
-    InVertex* const g_in = pd.in.data() + first_in;
-    for (uint32_t i = 0; i < dc.count; i++) decode_vertex(L, p, g_in[i]);
+    pd.in.resize(first_in + (size_t)dc.count * slots);
+    InSlot* const g_in0 = pd.in.data() + first_in;
+    auto g_in = [&](size_t i) -> InVertex& { return *(InVertex*)(g_in0 + i * slots); };
+    const bool tris = dc.prim < PRIM_LINES;
+    const bool reuse = vtx_reuse() && tris && L.vsize <= 16;
+    uint32_t nverts = dc.count;   // of them, those that are new
+    static std::vector<uint32_t> s_remap;
+    uint32_t* remap = nullptr;
+    const InVertex* last_in = &g_in(dc.count - 1);
+    uint32_t state = ~0u;
+    bool joined = false;          // the draw continues the run before it
+    if (!draw_mtx()) state = snapshot_state(false);
+    if (reuse) {
+        Batch& rb = batch();
+        const uint32_t base = rb.vert_count;
+        joined = g_run.vat == dc.vat && g_run.cp_gen == g_state.cp_gen && g_run.state == state && g_run.frame == g_frame_counter &&
+                 !rb.cmds.empty() && g_run.cmds == rb.cmds.size() && !pd.draws.empty() &&
+                 !memcmp(g_run.xf_gen, g_state.xf_gen, sizeof(g_run.xf_gen));
+        if (joined) {
+            const Cmd& c = rb.cmds.back();
+            joined = c.type == CmdType::Draw && c.prim == 0 && c.state == state && c.vfirst + c.vcount == base &&
+                     (size_t)c.first + c.count == rb.indices.size();
+        }
+        if (!joined) {
+            if (++g_vtx_epoch == 0) { memset(g_vtx, 0, sizeof(g_vtx)); g_vtx_epoch = 1; }
+            g_run.vat = dc.vat;
+            g_run.cp_gen = g_state.cp_gen;
+            memcpy(g_run.xf_gen, g_state.xf_gen, sizeof(g_run.xf_gen));
+            g_run.state = state;
+            g_run.frame = g_frame_counter;
+            g_run.out0 = base;
+            g_run.in0 = first_in;
+        }
+        if (s_remap.size() < dc.count) s_remap.resize(dc.count + 256);
+        remap = s_remap.data();
+        const uint32_t vs = L.vsize, epoch = g_vtx_epoch, wide = vs > 8;
+        uint32_t mask[4];
+        for (uint32_t w = 0; w < 4; w++) mask[w] = vs >= 4 * w + 4 ? ~0u : vs <= 4 * w ? 0u : (1u << (8 * (vs - 4 * w))) - 1;
+        const uint8_t* const end = dc.data + (size_t)dc.count * vs;
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < dc.count; i++, p = dc.data + (size_t)i * vs) {
+            uint32_t k[4] = {0, 0, 0, 0};
+            if (wide) memcpy(k, p, p + 16 <= end ? 16 : vs);
+            else if (p + 8 <= end) memcpy(k, p, 8);
+            else memcpy(k, p, vs);
+            k[0] &= mask[0]; k[1] &= mask[1];
+            uint32_t h = k[0] * 0x9E3779B1u + k[1] * 0x85EBCA77u;
+            if (wide) { k[2] &= mask[2]; k[3] &= mask[3]; h += k[2] * 0xC2B2AE3Du + k[3] * 0x27D4EB2Fu; }
+            VtxEntry& e = g_vtx[(h ^ (h >> 15)) * 0x2C1B3C6Du >> (32 - kVtxBits)];
+            if (e.epoch == epoch && e.k[0] == k[0] && e.k[1] == k[1] && e.k[2] == k[2] && e.k[3] == k[3]) {
+                remap[i] = e.idx;
+                continue;
+            }
+            e.epoch = epoch;
+            e.k[0] = k[0]; e.k[1] = k[1]; e.k[2] = k[2]; e.k[3] = k[3];
+            e.idx = remap[i] = base + n;
+#ifdef __vita__
+            __builtin_prefetch((const char*)&g_in(n + 3), 1);
+            __builtin_prefetch((const char*)&g_in(n + 3) + 32, 1);
+#endif
+            decode_vertex(L, p, g_in(n), needs);
+            n++;
+        }
+        nverts = n;
+        last_in = (const InVertex*)(pd.in.data() + g_run.in0 + (size_t)(remap[dc.count - 1] - g_run.out0) * slots);
+        pd.in.resize(first_in + (size_t)n * slots);
+    } else {
+        g_run.vat = -1;
+        for (uint32_t i = 0; i < dc.count; i++) {
+#ifdef __vita__
+            if (i + 4 < dc.count) {   // the lines the vertex after next will be written to
+                __builtin_prefetch((const char*)&g_in(i + 4), 1);
+                __builtin_prefetch((const char*)&g_in(i + 4) + 32, 1);
+            }
+#endif
+            decode_vertex(L, p, g_in(i), needs);
+        }
+    }
     if (L.nrm_desc) {
-        const InVertex& last = g_in[dc.count - 1];
+        const InVertex& last = *last_in;
         memcpy(g_last_nrm, last.nrm, sizeof(g_last_nrm));
         if (L.nbt) { memcpy(g_last_bin, last.bin, sizeof(g_last_bin)); memcpy(g_last_tan, last.tan, sizeof(g_last_tan)); }
     }
@@ -1469,20 +1679,20 @@ static void draw_impl(const DrawCall& dc) {
         // holds can be told from one the decode produced.
         for (uint32_t i = 0; i < dc.count; i++)
             for (uint32_t j = i + 1; j < dc.count; j++) {
-                const float dx = g_in[i].pos[0] - g_in[j].pos[0], dy = g_in[i].pos[1] - g_in[j].pos[1], dz = g_in[i].pos[2] - g_in[j].pos[2];
+                const float dx = g_in(i).pos[0] - g_in(j).pos[0], dy = g_in(i).pos[1] - g_in(j).pos[1], dz = g_in(i).pos[2] - g_in(j).pos[2];
                 const float d2 = dx * dx + dy * dy + dz * dz;
-                if (d2 > 0.0f && d2 < 0.05f * 0.05f && L.pos_desc >= 2 && g_in[i].pos_idx != g_in[j].pos_idx) {
-                    const uint8_t* a = phys_ptr(g_state.cp[0xA0] + g_in[i].pos_idx * g_state.cp[0xB0]);
-                    const uint8_t* bq = phys_ptr(g_state.cp[0xA0] + g_in[j].pos_idx * g_state.cp[0xB0]);
+                if (d2 > 0.0f && d2 < 0.05f * 0.05f && L.pos_desc >= 2 && g_in(i).pos_idx != g_in(j).pos_idx) {
+                    const uint8_t* a = phys_ptr(g_state.cp[0xA0] + g_in(i).pos_idx * g_state.cp[0xB0]);
+                    const uint8_t* bq = phys_ptr(g_state.cp[0xA0] + g_in(j).pos_idx * g_state.cp[0xB0]);
                     fprintf(stderr, "      neardup v%u(idx %u) v%u(idx %u) d=%.4f raw %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X | %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X\n",
-                            i, g_in[i].pos_idx, j, g_in[j].pos_idx, sqrtf(d2),
+                            i, g_in(i).pos_idx, j, g_in(j).pos_idx, sqrtf(d2),
                             a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11],
                             bq[0], bq[1], bq[2], bq[3], bq[4], bq[5], bq[6], bq[7], bq[8], bq[9], bq[10], bq[11]);
                 }
             }
         uint32_t seen = 0xFFFFFFFF;
         for (uint32_t i = 0; i < dc.count && i < 12; i++) {
-            const InVertex& v = g_in[i];
+            const InVertex& v = g_in(i);
             fprintf(stderr, "      v%u pnmtx=%u idx=%u pos=%.2f,%.2f,%.2f\n", i, v.pnmtx, v.pos_idx, v.pos[0], v.pos[1], v.pos[2]);
             if (v.pnmtx != seen) {
                 seen = v.pnmtx;
@@ -1496,12 +1706,15 @@ static void draw_impl(const DrawCall& dc) {
     // Transformed straight into the batch, each vertex once; the primitive's shape is
     // expressed by the indices below.
     Batch& b = batch();
-    const uint32_t base = (uint32_t)b.verts.size();
-    b.verts.resize(base + dc.count);
+    const uint32_t base = b.vert_count;
+    b.vert_count += nverts;
+    if (keep_verts()) b.verts.resize(b.vert_count);
+    if (!joined) {
     XfDraw d;
+    d.slots = slots;
     d.first_in = first_in;
     d.first_out = base;
-    d.count = dc.count;
+    d.count = nverts;
     d.seq = g_draw_seq;
     d.has_nrm = L.nrm_desc != 0;
     for (int c = 0; c < 2; c++) { d.col_desc[c] = (uint8_t)L.col_desc[c]; d.col_fmt[c] = (uint8_t)L.col_fmt[c]; }
@@ -1528,6 +1741,9 @@ static void draw_impl(const DrawCall& dc) {
         t_plan_valid = false;  // snapshots restart every frame; no carrying a plan over
         transform_draw(pd, d, b);
     }
+    } else {
+        pd.draws.back().count += nverts;   // under the same registers, and for the same command
+    }
     GpuVertex* out = b.verts.data() + base;
 
     // GCN_MTXLOG=<n> prints the position matrix and projection of every draw in the nth
@@ -1540,10 +1756,10 @@ static void draw_impl(const DrawCall& dc) {
     static uint32_t c_gen = 0, c_pnmtx = ~0u, c_mtx = 0;
     static size_t c_mtxs_size = ~(size_t)0;
     static bool c_view_space = false;
-    const uint32_t pnmtx0 = g_in[0].pnmtx;
+    const uint32_t pnmtx0 = g_in(0).pnmtx;
     const bool mtx_cached = c_gen == g_state.xf_gen[XF_MTX] && c_pnmtx == pnmtx0 && c_mtxs_size == b.mtxs.size();
-    if (!mtx_cached) c_view_space = pos_matrix_is_view_space(pnmtx0);
-    uint32_t state = snapshot_state(c_view_space);
+    if (!mtx_cached) c_view_space = draw_mtx() && pos_matrix_is_view_space(pnmtx0);
+    if (draw_mtx()) state = snapshot_state(c_view_space);
     if (g_mtxlog) {
         // GCN_WATCH=a,b,c prints those guest addresses every frame. Sparse snapshots cannot
         // tell a steady flag from one that blinks, so this samples every frame.
@@ -1563,11 +1779,11 @@ static void draw_impl(const DrawCall& dc) {
         if (g_frame_counter == g_mtxlog) g_mtx_draw = 0;
     }
     if (mtxlog_frame()) {
-        const uint32_t m = (g_in[0].pnmtx & 63) * 4;
+        const uint32_t m = (g_in(0).pnmtx & 63) * 4;
         const PixelState& ps = b.states[state];
         fprintf(stderr, "[mtx] %3u n=%4u pnmtx=%2u st=%u | %8.3f %8.3f %8.3f %10.2f | %8.3f %8.3f %8.3f %10.2f"
                 " | %8.3f %8.3f %8.3f %10.2f | out0=%.1f,%.1f,%.1f |",
-                g_mtx_draw, dc.count, g_in[0].pnmtx & 63, state,
+                g_mtx_draw, dc.count, g_in(0).pnmtx & 63, state,
                 xf_f(m + 0), xf_f(m + 1), xf_f(m + 2), xf_f(m + 3),
                 xf_f(m + 4), xf_f(m + 5), xf_f(m + 6), xf_f(m + 7),
                 xf_f(m + 8), xf_f(m + 9), xf_f(m + 10), xf_f(m + 11),
@@ -1600,7 +1816,7 @@ static void draw_impl(const DrawCall& dc) {
     }
     if (pnm_lo >= 0 && (int)g_frame_counter >= pnm_lo && (int)g_frame_counter <= pnm_hi &&
         dc.count) {
-        const uint32_t m = (g_in[0].pnmtx & 63) * 4;
+        const uint32_t m = (g_in(0).pnmtx & 63) * 4;
         static float last[12];
         static uint32_t last_frame = ~0u;
         float cur[12];
@@ -1610,8 +1826,8 @@ static void draw_impl(const DrawCall& dc) {
             last_frame = g_frame_counter;
             fprintf(stderr, "[pnm] f%u n=%4u id=%2u ident=%d | %7.3f %7.3f %7.3f %9.2f |"
                             " %7.3f %7.3f %7.3f %9.2f | %7.3f %7.3f %7.3f %9.2f\n",
-                    g_frame_counter, dc.count, g_in[0].pnmtx & 63,
-                    (int)pos_matrix_is_view_space(g_in[0].pnmtx), cur[0], cur[1], cur[2], cur[3],
+                    g_frame_counter, dc.count, g_in(0).pnmtx & 63,
+                    (int)pos_matrix_is_view_space(g_in(0).pnmtx), cur[0], cur[1], cur[2], cur[3],
                     cur[4], cur[5], cur[6], cur[7], cur[8], cur[9], cur[10], cur[11]);
         }
     }
@@ -1619,11 +1835,13 @@ static void draw_impl(const DrawCall& dc) {
     // for why that one stands for the draw. Appended only when it differs from the last
     // one appended, so the draws of one rigid object share an index.
     uint32_t mtx;
-    if (mtx_cached) {
+    if (!draw_mtx()) {
+        mtx = 0;
+    } else if (mtx_cached) {
         mtx = c_mtx;
     } else {
         mtx = (uint32_t)b.mtxs.size() / 12;
-        const uint32_t m = (g_in[0].pnmtx & 63) * 4;
+        const uint32_t m = (g_in(0).pnmtx & 63) * 4;
         float cur[12];
         for (int i = 0; i < 12; i++) cur[i] = xf_f(m + i);
         if (mtx > 0 && memcmp(cur, &b.mtxs[(mtx - 1) * 12], sizeof(cur)) == 0) {
@@ -1651,7 +1869,7 @@ static void draw_impl(const DrawCall& dc) {
     }
     b.indices.resize(first + nidx);
     uint32_t* ip = b.indices.data() + first;
-    auto push = [&](uint32_t i) { *ip++ = base + i; };
+    auto push = [&](uint32_t i) { *ip++ = remap ? remap[i] : base + i; };
     switch (dc.prim) {
     case PRIM_QUADS: case PRIM_QUADS2:
         for (uint32_t i = 0; i + 3 < dc.count; i += 4) { push(i); push(i + 1); push(i + 2); push(i); push(i + 2); push(i + 3); }
@@ -1690,8 +1908,9 @@ static void draw_impl(const DrawCall& dc) {
         if (last.type == CmdType::Draw && last.state == state && last.prim == prim &&
             last.mtx == mtx && last.first + last.count == first && last.vfirst + last.vcount == base) {
             last.count += count;
-            last.vcount += dc.count;
+            last.vcount += nverts;
             pd.draws.back().cmd = (uint32_t)b.cmds.size() - 1;
+            g_run.cmds = b.cmds.size();
             return;
         }
     }
@@ -1703,9 +1922,10 @@ static void draw_impl(const DrawCall& dc) {
     c.count = count;
     c.mtx = mtx;
     c.vfirst = base;
-    c.vcount = dc.count;
+    c.vcount = nverts;
     pd.draws.back().cmd = (uint32_t)b.cmds.size();
     b.cmds.push_back(c);
+    g_run.cmds = b.cmds.size();
 }
 
 // ---------------------------------------------------------------------------

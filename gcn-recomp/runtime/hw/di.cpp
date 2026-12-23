@@ -1,4 +1,5 @@
 // DVD Interface: command execution against the disc, incl. audio stream commands.
+#include "../gx/render.h"
 #include "../runtime.h"
 #include "../platform.h"
 
@@ -362,19 +363,25 @@ static void di_complete() {
     di_update_irq();
 }
 
+// What the disc has cost so far: the game stands still for as long.
+std::atomic<uint64_t> g_disc_us{0}, g_disc_bytes{0}, g_disc_reads{0};
+
 static void di_execute() {
     uint32_t cmd = g_cmd[0] >> 24;
     uint64_t delay = TB_FREQ / 10000;  // 100us base latency
     switch (cmd) {
     case 0xA8: {
+        gx::g_disc_read_frame = gx::g_frames_submitted.load();
         uint32_t sub = (g_cmd[0] >> 16) & 0xFF;
         uint64_t offset = sub == 0x40 ? 0 : (uint64_t)g_cmd[1] << 2;
         uint32_t len = g_dilen;
         LOG(LOG_DVD, "read off=%09llX len=%X -> %08X", (unsigned long long)offset, len, g_dimar);
         const uint32_t fit = dma_fit("DVD", g_dimar, len);
         debug_guest_check("before DVD read");
+        const uint64_t read_from = host_ns();
         if (fit && !iso_read(offset, phys_ptr(g_dimar), fit))
             LOG(LOG_DVD, "read past end of image");
+        g_disc_us += (host_ns() - read_from) / 1000; g_disc_bytes += fit; g_disc_reads++;
         debug_guard_dma("DVD read", g_dimar, len);
         debug_guest_check("after DVD read");
         g_dimar += len;

@@ -260,6 +260,53 @@ static inline void STF32(uint32_t a, double d) {
     float f = (float)d; uint32_t v; memcpy(&v, &f, 4); ST32(a, v);
 }
 
+/* ---- accesses at a base and an offset (optimize_gen.py) ----
+   The base alone says what the access is to, so for a run of them on one object the test
+   and the mask are made once. The R forms are for the stack and the small-data areas,
+   which are always memory. */
+#ifdef GCN_GENERATED
+#ifdef GCN_SMALL_MEM
+#define GCN_BASED(b, o) (GCN_MEM + ((b) & 0x01FFFFFFu) + (o))
+#else
+#define GCN_BASED(b, o) HOST((b) + (uint32_t)(o))
+#endif
+#define GCN_AI static inline __attribute__((always_inline))
+/* Slow paths, out of the way of the code that runs. */
+#define GCN_SLOW __attribute__((cold, noinline, unused)) static
+GCN_SLOW void st32_slow(uint32_t a, uint32_t v) { ST32(a, v); }
+GCN_SLOW void st16_slow(uint32_t a, uint32_t v) { ST16(a, v); }
+GCN_SLOW void st8_slow(uint32_t a, uint32_t v) { ST8(a, v); }
+GCN_SLOW void st64_slow(uint32_t a, uint64_t v) { ST64(a, v); }
+GCN_SLOW uint32_t ld32_slow(uint32_t a) { return LD32(a); }
+GCN_SLOW uint32_t ld16_slow(uint32_t a) { return LD16(a); }
+GCN_SLOW uint32_t ld8_slow(uint32_t a) { return LD8(a); }
+GCN_SLOW uint64_t ld64_slow(uint32_t a) { return LD64(a); }
+/* A base known here to be the hardware's (the gather pipe, above all) is not a slow path. */
+#define GCN_HW_KNOWN(b) (__builtin_constant_p(b) && IS_MMIO(b))
+GCN_AI uint32_t LDR32(uint32_t b, int32_t o) { uint32_t v; memcpy(&v, GCN_BASED(b, o), 4); return GCN_BSWAP32(v); }
+GCN_AI uint32_t LDR16(uint32_t b, int32_t o) { uint16_t v; memcpy(&v, GCN_BASED(b, o), 2); return GCN_BSWAP16(v); }
+GCN_AI uint32_t LDR8(uint32_t b, int32_t o) { return *GCN_BASED(b, o); }
+GCN_AI uint64_t LDR64(uint32_t b, int32_t o) { uint64_t v; memcpy(&v, GCN_BASED(b, o), 8); return GCN_BSWAP64(v); }
+GCN_AI void STR32(uint32_t b, int32_t o, uint32_t v) { v = GCN_BSWAP32(v); memcpy(GCN_BASED(b, o), &v, 4); }
+GCN_AI void STR16(uint32_t b, int32_t o, uint32_t v) { uint16_t h = GCN_BSWAP16((uint16_t)v); memcpy(GCN_BASED(b, o), &h, 2); }
+GCN_AI void STR8(uint32_t b, int32_t o, uint32_t v) { *GCN_BASED(b, o) = (uint8_t)v; }
+GCN_AI void STR64(uint32_t b, int32_t o, uint64_t v) { v = GCN_BSWAP64(v); memcpy(GCN_BASED(b, o), &v, 8); }
+#define GCN_LDO(n, T) GCN_AI T LDO##n(uint32_t b, int32_t o) { \
+    if (GCN_HW_KNOWN(b)) return LD##n(b + (uint32_t)o); \
+    if (UNLIKELY(IS_MMIO(b))) return ld##n##_slow(b + (uint32_t)o); return LDR##n(b, o); }
+#define GCN_STO(n, T) GCN_AI void STO##n(uint32_t b, int32_t o, T v) { \
+    if (GCN_HW_KNOWN(b)) { ST##n(b + (uint32_t)o, v); return; } \
+    if (UNLIKELY(IS_MMIO(b))) { st##n##_slow(b + (uint32_t)o, v); return; } STR##n(b, o, v); }
+GCN_LDO(32, uint32_t) GCN_LDO(16, uint32_t) GCN_LDO(8, uint32_t) GCN_LDO(64, uint64_t)
+GCN_STO(32, uint32_t) GCN_STO(16, uint32_t) GCN_STO(8, uint32_t) GCN_STO(64, uint64_t)
+GCN_AI uint32_t LDRS16(uint32_t b, int32_t o) { return (uint32_t)(int32_t)(int16_t)LDR16(b, o); }
+GCN_AI uint32_t LDOS16(uint32_t b, int32_t o) { return (uint32_t)(int32_t)(int16_t)LDO16(b, o); }
+GCN_AI double LDRF32(uint32_t b, int32_t o) { uint32_t v = LDR32(b, o); float f; memcpy(&f, &v, 4); return (double)f; }
+GCN_AI double LDOF32(uint32_t b, int32_t o) { uint32_t v = LDO32(b, o); float f; memcpy(&f, &v, 4); return (double)f; }
+GCN_AI void STRF32(uint32_t b, int32_t o, double d) { float f = (float)d; uint32_t v; memcpy(&v, &f, 4); STR32(b, o, v); }
+GCN_AI void STOF32(uint32_t b, int32_t o, double d) { float f = (float)d; uint32_t v; memcpy(&v, &f, 4); STO32(b, o, v); }
+#endif
+
 /* ---- condition register / xer ---- */
 #define CRB(n) ((c->cr[(n) >> 2] >> (3 - ((n) & 3))) & 1)
 #define SET_CRB(n, v) do { int _s = 3 - ((n) & 3); \
@@ -419,13 +466,19 @@ jmp_buf* hle_context_jmpbuf(CPU* c);
 /* The guest clock. Every backward branch in recompiled code passes through IRQ_CHECK,
    which counts it; with the virtual clock (the default) guest time *is* that count, so a
    run that executes the same instructions reads the same time base, and its timed events
-   -- retrace, DVD completion, decrementer -- land on the same instructions. g_vlimit is the
+   -- retrace, DVD completion, decrementer -- land on the same instructions. g_vclock.limit is the
    count at which the next event is due (or 0 when the runtime wants attention), so the
    hot path is one increment and one compare. See clock_* in cpu.cpp. */
-extern volatile uint64_t g_vcount;
-extern volatile uint64_t g_vlimit;
-void irq_poll(CPU* c);
-#define IRQ_CHECK() do { if (UNLIKELY(++g_vcount >= g_vlimit)) irq_poll(c); } while (0)
+/* Both are 32 bits, over a 64-bit base that cpu.cpp keeps: as 64-bit counters the check was
+   some twenty instructions on a 32-bit ARM, at 200k back-edges a frame. */
+typedef struct { volatile uint32_t count, limit; } GuestClock;
+extern GuestClock g_vclock;
+void irq_poll(CPU* c)
+#ifdef GCN_GENERATED
+    __attribute__((cold))
+#endif
+    ;
+#define IRQ_CHECK() do { if (UNLIKELY(++g_vclock.count >= g_vclock.limit)) irq_poll(c); } while (0)
 /* The OS idle spin (tables/idle.txt): nothing will change until the next event, so the
    runtime may skip guest time forward to it, and sleep the host meanwhile. */
 void idle_hint(CPU* c);

@@ -203,6 +203,7 @@ uint32_t vertex_size(int vat) {
 }
 
 // ---- skim (see gx.h) ----
+uint32_t g_skim_draws;   // draw commands skimmed so far, on the guest thread
 static uint32_t s_cp[256];
 static uint32_t s_cp_gen = 1;
 static uint32_t s_bp[256];
@@ -285,6 +286,7 @@ uint32_t skim(const uint8_t* data, uint32_t len, bool partial_ok, std::vector<ui
                 const uint32_t count = be16(p + 1);
                 need = 3 + skim_vertex_size(cmd & 7) * count;
                 if (avail < need) goto partial;
+                g_skim_draws++;
                 break;
             }
             need = 1;  // process() logs it and skips a byte; so will the front end

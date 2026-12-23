@@ -6,6 +6,10 @@
 #include "render.h"
 #include "texture.h"
 #include <unordered_map>
+#include <atomic>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 namespace gx {
 
@@ -87,8 +91,9 @@ static void decode_dxt_block(const uint8_t* src, uint32_t* dst, uint32_t stride,
     }
 }
 
-// Decode one mip level. `src` points to the level's data in guest memory.
-static void decode_level(const uint8_t* src, uint32_t fmt, uint32_t w, uint32_t h, const uint8_t* pal,
+// Decode one mip level, a texel at a time: what decode_level below has to match, and what it
+// leaves the odd edges to. `src` points to the level's data in guest memory.
+static void decode_level_plain(const uint8_t* src, uint32_t fmt, uint32_t w, uint32_t h, const uint8_t* pal,
                          uint32_t tlut_fmt, uint32_t* dst) {
     FmtInfo fi = fmt_info(fmt);
     uint32_t bx_count = (w + fi.bw - 1) / fi.bw, by_count = (h + fi.bh - 1) / fi.bh;
@@ -182,6 +187,164 @@ static void decode_level(const uint8_t* src, uint32_t fmt, uint32_t w, uint32_t 
                 src += fi.bw * fi.bh * fi.bpp / 8;
                 break;
             }
+        }
+    }
+}
+
+// The same, by whole rows of blocks: each format has its own loop, a palette is decoded once
+// into a table, and there is no test per texel. A level whose sides are not whole blocks goes
+// into a padded one first. A loading screen decodes a hundred textures in one frame, and a
+// film is a few large ones for every frame shown.
+// GCN_TEX_CHECK=1 decodes everything both ways and compares; GCN_TEX_PLAIN=1 is the old way.
+template <uint32_t BW, uint32_t BH, uint32_t BYTES, class Row>
+static inline void each_block(const uint8_t* src, uint32_t w, uint32_t h, uint32_t* dst, Row row) {
+    for (uint32_t y = 0; y < h; y += BH)
+        for (uint32_t x = 0; x < w; x += BW, src += BYTES) {
+            __builtin_prefetch(src + 96);
+            uint32_t* d = dst + y * w + x;
+            for (uint32_t r = 0; r < BH; r++, d += w) row(src, r, d);
+        }
+}
+
+static bool decode_blocks(const uint8_t* src, uint32_t fmt, uint32_t w, uint32_t h, const uint8_t* pal,
+                          size_t pal_bytes, uint32_t tlut_fmt, uint32_t* dst) {
+    switch (fmt) {
+    case TF_I4:
+        each_block<8, 8, 32>(src, w, h, dst, [](const uint8_t* s, uint32_t r, uint32_t* d) {
+            s += r * 4;
+            for (int i = 0; i < 4; i++) { const uint32_t b = s[i]; d[i * 2] = (b >> 4) * 0x11111111u; d[i * 2 + 1] = (b & 15) * 0x11111111u; }
+        });
+        return true;
+    case TF_I8:
+        each_block<8, 4, 32>(src, w, h, dst, [](const uint8_t* s, uint32_t r, uint32_t* d) {
+            s += r * 8;
+#ifdef __ARM_NEON
+            const uint8x8_t v = vld1_u8(s);
+            const uint8x8x4_t q = {{v, v, v, v}};
+            vst4_u8((uint8_t*)d, q);
+#else
+            for (int i = 0; i < 8; i++) d[i] = s[i] * 0x01010101u;
+#endif
+        });
+        return true;
+    case TF_IA4:
+        each_block<8, 4, 32>(src, w, h, dst, [](const uint8_t* s, uint32_t r, uint32_t* d) {
+            s += r * 8;
+            for (int i = 0; i < 8; i++) d[i] = (s[i] & 15u) * 0x00111111u | (s[i] >> 4) * 0x11000000u;
+        });
+        return true;
+    case TF_IA8:
+        each_block<4, 4, 32>(src, w, h, dst, [](const uint8_t* s, uint32_t r, uint32_t* d) {
+            s += r * 8;
+#ifdef __ARM_NEON
+            const uint8x8_t v = vld1_u8(s);
+            const uint8x8x2_t ai = vuzp_u8(v, v);          // alphas, intensities
+            const uint8x8x2_t ii = vzip_u8(ai.val[1], ai.val[1]), ia = vzip_u8(ai.val[1], ai.val[0]);
+            const uint16x4x2_t o = vzip_u16(vreinterpret_u16_u8(ii.val[0]), vreinterpret_u16_u8(ia.val[0]));
+            vst1_u16((uint16_t*)d, o.val[0]); vst1_u16((uint16_t*)(d + 2), o.val[1]);
+#else
+            for (int i = 0; i < 4; i++) d[i] = s[i * 2 + 1] * 0x00010101u | (uint32_t)s[i * 2] << 24;
+#endif
+        });
+        return true;
+    case TF_RGB565:
+        each_block<4, 4, 32>(src, w, h, dst, [](const uint8_t* s, uint32_t r, uint32_t* d) {
+            for (int i = 0; i < 4; i++) d[i] = decode_565(be16(s + r * 8 + i * 2));
+        });
+        return true;
+    case TF_RGB5A3:
+        each_block<4, 4, 32>(src, w, h, dst, [](const uint8_t* s, uint32_t r, uint32_t* d) {
+            for (int i = 0; i < 4; i++) d[i] = decode_5a3(be16(s + r * 8 + i * 2));
+        });
+        return true;
+    case TF_RGBA8:
+        each_block<4, 4, 64>(src, w, h, dst, [](const uint8_t* s, uint32_t r, uint32_t* d) {
+            s += r * 8;
+            for (int i = 0; i < 4; i++) d[i] = rgba(s[i * 2 + 1], s[32 + i * 2], s[33 + i * 2], s[i * 2]);
+        });
+        return true;
+    case TF_CI4: case TF_CI8: {
+        const uint32_t n = fmt == TF_CI4 ? 16 : 256;
+        if (pal_bytes < n * 2) return false;
+        uint32_t t[256];
+        for (uint32_t i = 0; i < n; i++) t[i] = decode_tlut(pal, i, tlut_fmt);
+        if (fmt == TF_CI4)
+            each_block<8, 8, 32>(src, w, h, dst, [&t](const uint8_t* s, uint32_t r, uint32_t* d) {
+                s += r * 4;
+                for (int i = 0; i < 4; i++) { d[i * 2] = t[s[i] >> 4]; d[i * 2 + 1] = t[s[i] & 15]; }
+            });
+        else
+            each_block<8, 4, 32>(src, w, h, dst, [&t](const uint8_t* s, uint32_t r, uint32_t* d) {
+                s += r * 8;
+                for (int i = 0; i < 8; i++) d[i] = t[s[i]];
+            });
+        return true;
+    }
+    case TF_CMPR:
+        for (uint32_t y = 0; y < h; y += 8)
+            for (uint32_t x = 0; x < w; x += 8) {
+                __builtin_prefetch(src + 96);
+                for (uint32_t sb = 0; sb < 4; sb++, src += 8) {
+                    const uint32_t c0 = be16(src), c1 = be16(src + 2);
+                    uint32_t p[4] = {decode_565((uint16_t)c0), decode_565((uint16_t)c1)};
+                    // Two channels to a word, sixteen bits each: thirds as x * 43691 >> 17 (exact to 765).
+                    const uint32_t r0 = p[0] & 255, g0 = p[0] >> 8 & 255, b0 = p[0] >> 16 & 255;
+                    const uint32_t r1 = p[1] & 255, g1 = p[1] >> 8 & 255, b1 = p[1] >> 16 & 255;
+                    if (c0 > c1) {
+                        auto third = [](uint32_t v) { return v * 43691u >> 17; };
+                        p[2] = rgba(third(2 * r0 + r1), third(2 * g0 + g1), third(2 * b0 + b1), 255);
+                        p[3] = rgba(third(r0 + 2 * r1), third(g0 + 2 * g1), third(b0 + 2 * b1), 255);
+                    } else {
+                        p[2] = rgba((r0 + r1) >> 1, (g0 + g1) >> 1, (b0 + b1) >> 1, 255);
+                        p[3] = p[2] & 0x00FFFFFFu;
+                    }
+                    uint32_t* d = dst + (y + (sb >> 1) * 4) * w + x + (sb & 1) * 4;
+                    for (int r = 0; r < 4; r++, d += w) {
+                        const uint32_t b = src[4 + r];
+                        d[0] = p[b >> 6]; d[1] = p[b >> 4 & 3]; d[2] = p[b >> 2 & 3]; d[3] = p[b & 3];
+                    }
+                }
+            }
+        return true;
+    default: return false;
+    }
+}
+
+std::atomic<uint64_t> g_tex_us{0}, g_tex_texels{0}, g_tex_count{0};   // for the log
+static void decode_level(const uint8_t* src, uint32_t fmt, uint32_t w, uint32_t h, const uint8_t* pal,
+                         uint32_t tlut_fmt, uint32_t* dst) {
+    static const bool plain = getenv("GCN_TEX_PLAIN") != nullptr, check = getenv("GCN_TEX_CHECK") != nullptr;
+    const uint64_t from = host_ns();
+    const size_t pal_bytes = pal >= g_tlut_mem && pal < g_tlut_mem + sizeof g_tlut_mem ? (size_t)(g_tlut_mem + sizeof g_tlut_mem - pal) : 0;
+    const FmtInfo fi = fmt_info(fmt);
+    const uint32_t bw = (w + fi.bw - 1) / fi.bw * fi.bw, bh = (h + fi.bh - 1) / fi.bh * fi.bh;
+    bool done = false;
+    if (!plain) {
+        if (bw == w && bh == h) done = decode_blocks(src, fmt, w, h, pal, pal_bytes, tlut_fmt, dst);
+        else {
+            static thread_local std::vector<uint32_t> pad;
+            pad.resize(bw * bh);
+            done = decode_blocks(src, fmt, bw, bh, pal, pal_bytes, tlut_fmt, pad.data());
+            if (done) for (uint32_t y = 0; y < h; y++) memcpy(dst + y * w, pad.data() + y * bw, w * 4);
+        }
+    }
+    if (!done) decode_level_plain(src, fmt, w, h, pal, tlut_fmt, dst);
+    g_tex_us += (host_ns() - from) / 1000; g_tex_texels += w * h; g_tex_count++;
+    if (check) {
+        static uint32_t n[16], bad;
+        static uint64_t plain_us, texels;
+        std::vector<uint32_t> want(w * h);
+        const uint64_t t = host_ns();
+        decode_level_plain(src, fmt, w, h, pal, tlut_fmt, want.data());
+        plain_us += (host_ns() - t) / 1000; texels += w * h;
+        if (memcmp(want.data(), dst, w * h * 4) && bad++ < 20)
+            fprintf(stderr, "[texcheck] WRONG: format %u, %ux%u\n", fmt, w, h);
+        static uint32_t total;
+        n[fmt & 15]++;
+        if (++total % 200 == 0) {
+            fprintf(stderr, "[texcheck] %u levels, %u wrong; old %llu us, new %llu us; by format", total, bad, (unsigned long long)plain_us, (unsigned long long)g_tex_us.load());
+            for (int i = 0; i < 16; i++) if (n[i]) fprintf(stderr, " %d:%u", i, n[i]);
+            fprintf(stderr, "\n");
         }
     }
 }
