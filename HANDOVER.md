@@ -34,7 +34,7 @@ Use both after any change to the generated code.
 No Vita version of any other game exists yet. The code in `gcn-recomp/runtime` should carry over, because the PC versions use the same
 runtime. This has not been tried. For each game:
 
-1. The addresses in `REVERB` and `NATIVE` in `optimize_gen.py` belong to this game only. To find the reverb function,look for the words `83DC01AC 83BC01B8`, followed within 64 bytes by `93BE01B8`. Set `REVERB` and `NATIVE` in
+1. The addresses in `REVERB` and `NATIVE` in `optimize_gen.py` belong to this game only. To find the reverb function, look for the words `83DC01AC 83BC01B8`, followed within 64 bytes by `93BE01B8`. Set `REVERB` and `NATIVE` in
    that file for the new game, and change the two constants that `reverb_native.cpp` reads (0x801FC398 and 0x801FC39C here).
 2. Find the loop that runs the extra fight steps and set `FIGHT_LOOPS` in `optimize_gen.py`.
 3. Record a new function order for that game. The one for this game does not fit another.
