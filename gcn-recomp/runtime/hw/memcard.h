@@ -25,4 +25,7 @@ private:
     std::vector<uint8_t> prog_;
     bool int_enabled_ = true;
     bool dirty_ = false;
+    void flush_when_quiet();
+    uint64_t changed_at_ = 0;     // Vita: when the game last wrote to the card
+    bool flush_pending_ = false;
 };

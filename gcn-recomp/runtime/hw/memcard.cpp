@@ -142,6 +142,16 @@ void MemCard::select() {
     prog_.clear();
 }
 
+void MemCard::flush_when_quiet() {
+    const uint64_t quiet = now_ticks() - changed_at_;
+    if (quiet < TB_FREQ / 2) {
+        event_schedule_in(TB_FREQ / 2 - quiet, [this] { flush_when_quiet(); });
+        return;
+    }
+    flush_pending_ = false;
+    flush();
+}
+
 bool MemCard::deselect() {
     bool irq = false;
     if (pos_) LOG(LOG_EXI, "memcard cmd %02X bytes=%u addr=%05X", cmd_, pos_, addr_);
@@ -168,7 +178,21 @@ bool MemCard::deselect() {
         irq = true;
         break;
     }
+#ifdef __vita__
+    // The game writes 128 bytes at a time. Writing the whole image for each of them took long
+    // enough on the Vita for the CARD library to time out ("Save failed!"), and wrote over
+    // 100 MB for one save. The image is written once the game has left the card alone for
+    // half a second.
+    if (dirty_) {
+        changed_at_ = now_ticks();
+        if (!flush_pending_) {
+            flush_pending_ = true;
+            event_schedule_in(TB_FREQ / 2, [this] { flush_when_quiet(); });
+        }
+    }
+#else
     if (dirty_) flush();
+#endif
     pos_ = 0;
     cmd_ = 0;
     return irq && int_enabled_;

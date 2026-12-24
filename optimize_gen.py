@@ -114,20 +114,28 @@ def psq(kind):
 
 
 ACCESS = re.compile(r'\b(LD|ST)(8|16|S16|32|F32|64)\(')
+STACK = ('r1_', 'r2_', 'r13_')
 BASED = re.compile(r'^\(?(r\d+_)(?: \+ \(uint32_t\)(-?\d+)\))?$')
 
 
-def based(s):
+def based(s, stepped=frozenset()):
     """Accesses at a register plus a constant, as accesses at a base and an offset: the test
     for a hardware register and the mask are then the base's alone, and the compiler makes
     them once for a run of accesses to one object. The stack and the two small-data areas are
-    memory without a test."""
+    memory without a test.
+
+    The mask only works when the base lies in the same region as the address. A loop that steps
+    its pointer in the load itself starts below the first element, and the first element can be
+    the disc ID at 0x80000000: memcmp of a save's owner with it read past the end of memory, and
+    no game could save. So a stepping access is made at the new address, and a register the
+    function steps like that (`stepped`) is no base for a positive offset."""
     at = {}
     if len(re.findall(r'uint32_t ea = ', s)) == 1:
         m = re.search(r'uint32_t ea = ([^;]*);', s)
         b = BASED.match(m[1])
         if b:
-            at['ea'] = (b[1], int(b[2] or 0), m.end())
+            step = re.search(r'\b' + b[1] + r' = ea;', s) and b[1] not in STACK
+            at['ea'] = ('ea', 0, m.end()) if step else (b[1], int(b[2] or 0), m.end())
     if len(re.findall(r'uint32_t ea_ = ', s)) == 1:
         m = re.search(r'uint32_t ea_ = ([^;]*);', s)
         b = BASED.match(m[1])
@@ -153,7 +161,9 @@ def based(s):
             if re.search(r'\b' + reg + r' [-+*|&^]?=(?!=)', s[since:m.start()]):
                 continue
             off += int(x[2] or 0)
-        kind = m[1] + ('R' if reg in ('r1_', 'r2_', 'r13_') else 'O') + m[2]
+        if reg in stepped and off > 0:
+            continue
+        kind = m[1] + ('R' if reg in STACK else 'O') + m[2]
         new = f'{kind}({reg}, {off}' + ''.join(', ' + v for v in a[1:]) + ')'
         s = s[:m.start()] + new + s[e:]
         pos = m.start() + len(kind) + 1
@@ -291,6 +301,7 @@ def optimise(name, body, mods):
                 lines[p].lout |= v
                 work.append(p)
 
+    stepped = {f'r{x}_' for L in lines for x in re.findall(r'c->r\[(\d+)\] = ea;', L.text)}
     used = set()
     out = []
     for L in lines:
@@ -307,7 +318,7 @@ def optimise(name, body, mods):
         if L.barrier:
             used |= dirty
         s = REG.sub(lambda m: loc(reg_of(m)), s)
-        s = based(s)
+        s = based(s, stepped)
         s = TAIL.sub(lambda m: f'{{ {spill(dirty)}{m[1].replace("(c", "(@C")} @RETURN }}', s)
         s = CALL.sub(lambda m: f'{{ {spill(dirty)}{m[0].replace("(c", "(@C")} {fill(refill)}}}', s)
         s = s.replace('IRQ_CHECK();', f'if (UNLIKELY(++g_vclock.count >= g_vclock.limit)) {{ {spill(dirty)}irq_poll(@C); }}')
