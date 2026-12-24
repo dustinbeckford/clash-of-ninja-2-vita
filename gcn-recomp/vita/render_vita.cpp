@@ -403,7 +403,7 @@ static bool g_bound_valid;             // false after a pass that bound its own 
 static uint32_t g_bound_tex[16];
 static GLuint g_bound_samp[16];
 static void bind_tex(int unit, uint32_t id, const GlTex* t, GLuint sampler) {
-    if (g_bound_valid && g_bound_tex[unit] == id && g_bound_samp[unit] == sampler) return;
+    if (g_bound_tex[unit] == id && g_bound_samp[unit] == sampler) return;
     glActiveTexture(GL_TEXTURE0 + unit);
     glBindTexture(GL_TEXTURE_2D, t ? t->tex : g_white);
     glBindSampler(unit, sampler);
@@ -497,6 +497,9 @@ static bool apply_state(const PixelState& st, int prim) {
     uint32_t maps = 0;
     for (uint32_t s = 0; s < key.nstages; s++) if (key.order[s] & 0x40) maps |= 1u << (key.order[s] & 7);
     for (uint32_t i = 0; i < key.nind; i++) maps |= 1u << ((key.iref >> (6 * i)) & 7);
+    // Forgotten for every unit at once: a draw without textures may come first, and the units it
+    // leaves alone are not bound to what the last frame's draws had there.
+    if (!g_bound_valid) { memset(g_bound_tex, 0xFF, sizeof g_bound_tex); g_bound_valid = true; }
     float tsz[16];
     for (int m = 0; m < 8; m++) {
         tsz[m * 2] = tsz[m * 2 + 1] = 1.0f;
@@ -513,7 +516,6 @@ static bool apply_state(const PixelState& st, int prim) {
             bind_tex(8 + m, pt ? st.tex_pal[m] : 0, pt, get_sampler(0, 1));
         }
     }
-    g_bound_valid = true;
     if (pr.texsize != -1) glUniform2fv(pr.texsize, 8, tsz);
 
     static const GLenum src[8] = {GL_ZERO, GL_ONE, GL_DST_COLOR, GL_ONE_MINUS_DST_COLOR, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_DST_ALPHA, GL_ONE_MINUS_DST_ALPHA};
