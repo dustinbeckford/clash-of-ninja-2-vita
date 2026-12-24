@@ -301,7 +301,7 @@ def optimise(name, body, mods):
                 lines[p].lout |= v
                 work.append(p)
 
-    stepped = {f'r{x}_' for L in lines for x in re.findall(r'c->r\[(\d+)\] = ea;', L.text)}
+    stepped = {f'r{x}_' for L in lines for x in re.findall(r'c->r\[(\d+)\] = ea;', L.text)} - set(STACK)   # every function steps r1, and it is never near an edge
     used = set()
     out = []
     for L in lines:
