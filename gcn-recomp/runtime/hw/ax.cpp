@@ -276,7 +276,13 @@ void output(uint32_t surround_addr, uint32_t lr_addr) {
 
 void ax_init() {}
 
+#ifdef GCN_WII
+void axwii_process_cmdlist(uint32_t addr, uint16_t size);
+#endif
 void ax_process_cmdlist(uint32_t addr, uint16_t size) {
+#ifdef GCN_WII
+    return axwii_process_cmdlist(addr, size);
+#endif
     uint32_t pb_addr = 0;
     uint32_t p = addr, end = addr + size + 64;
     auto rd = [&]() { uint16_t v = mem_r16(p); p += 2; return v; };

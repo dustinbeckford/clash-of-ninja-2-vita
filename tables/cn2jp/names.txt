@@ -1,0 +1,3 @@
+# hand-named functions: ADDR name
+800FF774 OSSaveContext
+800FFED4 OSPanic

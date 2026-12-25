@@ -8,6 +8,7 @@
 #include "runtime.h"
 #include "hw/dtk.h"
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <vector>
 
@@ -72,6 +73,7 @@ DtkState g_dtk;
 // what it expects of it; only its samples are left out of the mix.
 static bool g_music_muted;
 void audio_mute_music(bool muted) { g_music_muted = muted; }
+std::atomic<int> g_audio_volume{100};   // percent of everything the game plays (settings.h)
 std::mutex g_dtk_mutex;
 
 static int16_t adp_decode(int32_t bits, int32_t q, int32_t& h1, int32_t& h2) {
@@ -221,6 +223,8 @@ void audio_render(int16_t* out, int frames) {
         }
         ai_stream_advance(elapsed);
     }
+    if (const int v = g_audio_volume.load(std::memory_order_relaxed); v != 100)
+        for (int i = 0; i < 2 * frames; i++) out[i] = (int16_t)(out[i] * v / 100);
     audio_wav_capture(out, frames);
     if (g_audio_tap) g_audio_tap(out, frames);
 }

@@ -49,6 +49,11 @@ bool render_shader_cache_compiling();
 // Re-scale the EFB between frames. Call only when a whole frame is about to be drawn:
 // it discards the EFB's contents and every texture an EFB copy has produced.
 void render_set_internal_scale(int scale);
+int render_internal_scale();
+// How the finished picture is put into the window: its own shape or the window's, smoothed or in sharp dots.
+void render_set_picture(bool fill, bool sharp);
+// Draws w x h pixels (R first, premultiplied alpha, top line first) over the window, as large as fits; `changed` uploads them.
+void render_overlay(const uint32_t* px, int w, int h, bool changed);
 
 void render_set_window_size(int w, int h);
 

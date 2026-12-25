@@ -1171,6 +1171,9 @@ void main() { o = vec4(u_col, 1.0); }
 }
 
 void render_set_window_size(int w, int h) { g_win_w = w; g_win_h = h; }
+static bool g_fill_window, g_sharp_picture;
+void render_set_picture(bool fill, bool sharp) { g_fill_window = fill; g_sharp_picture = sharp; }
+int render_internal_scale() { return g_scale; }
 
 // Change how many samples the EFB keeps per hardware pixel, between frames.
 //
@@ -2373,6 +2376,12 @@ static void apply_state(const PixelState& st, int prim) {
             set_logic_op_off();
             glBlendEquation(GL_FUNC_ADD);
             GLenum sf = kBlendSrc[(bm >> 8) & 7], df = kBlendDst[(bm >> 5) & 7];
+            if ((bp[0x43] & 7) != 1) {   // an EFB format without alpha: destination alpha reads as one
+                auto one = [](GLenum f) {
+                    return f == GL_DST_ALPHA ? (GLenum)GL_ONE : f == GL_ONE_MINUS_DST_ALPHA ? (GLenum)GL_ZERO : f;
+                };
+                sf = one(sf), df = one(df);
+            }
             if (dst_alpha) {
                 auto src1 = [](GLenum f) {
                     return f == GL_SRC_ALPHA ? (GLenum)GL_SRC1_ALPHA
@@ -2514,7 +2523,7 @@ static void copy_writeback(const EfbCopyCmd& c) {
     const uint32_t bw = (w + tw - 1) / tw, bh = (h + 3) / 4;
     const uint32_t bytes = fmt == 6 ? bw * bh * 64 : bw * bh * 32;
     const bool known = one_byte || two_byte || (colour && !c.depth);
-    if (!known || (c.dest & 0x01FFFFFF) + bytes > RAM_SIZE) {
+    if (!known || (c.dest & DMA_MASK) + bytes > RAM_SIZE) {
         static bool warned;
         if (!warned) { warned = true; fprintf(stderr, "[copy] write-back of format %X%s not done\n", c.format, c.depth ? " (depth)" : ""); }
         copy_writeback_done(c.writeback_ticket, {});
@@ -2711,21 +2720,77 @@ static void blit_rect_to_output(GLuint src_tex, uint32_t tex_w, uint32_t tex_h, 
     glViewport(0, 0, g_win_w, g_win_h);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
-    // Letterbox to 4:3
+    // Letterbox to the console's picture shape
     int w = g_win_w, h = g_win_h;
-    int vw = w, vh = w * 3 / 4;
-    if (vh > h) { vh = h; vw = h * 4 / 3; }
+    int vw = w, vh = w * SCREEN_H / SCREEN_W;
+    if (vh > h) { vh = h; vw = h * SCREEN_W / SCREEN_H; }
+    if (g_fill_window) { vw = w; vh = h; }
     glViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
     glUseProgram(g_blit_prog);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, src_tex);
-    glBindSampler(0, 0);
+    static GLuint sharp;
+    if (g_sharp_picture && !sharp) {
+        glGenSamplers(1, &sharp);
+        for (const GLenum e : {GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER}) glSamplerParameteri(sharp, e, GL_NEAREST);
+        for (const GLenum e : {GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T}) glSamplerParameteri(sharp, e, GL_CLAMP_TO_EDGE);
+    }
+    glBindSampler(0, g_sharp_picture ? sharp : 0);
     glUniform1i(g_blit_u_src, 0);
     float rect[4] = {(float)rx / tex_w, (float)(ry + rh) / tex_h, (float)(rx + rw) / tex_w, (float)ry / tex_h};
     glUniform4fv(g_blit_u_rect, 1, rect);
     glBindVertexArray(g_copy_vao);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glBindVertexArray(g_vao);
+}
+
+void render_overlay(const uint32_t* px, int w, int h, bool changed) {
+    static GLuint tex, prog;
+    static GLint u_src, u_rect;
+    if (!prog) {
+        static const char* fs = GCN_GLSL_VERSION R"(
+in vec2 v_uv;
+uniform sampler2D u_src;
+out vec4 o;
+void main() { o = texture(u_src, vec2(v_uv.x, 1.0 - v_uv.y)); }
+)";
+        prog = link(compile(GL_VERTEX_SHADER, glsl_header_with_clip() + kCopyVS), compile(GL_FRAGMENT_SHADER, fs));
+        u_src = glGetUniformLocation(prog, "u_src");
+        u_rect = glGetUniformLocation(prog, "u_rect");
+        glGenTextures(1, &tex);
+        changed = true;
+    }
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    if (changed) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        for (const GLenum e : {GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER}) glTexParameteri(GL_TEXTURE_2D, e, GL_LINEAR);
+        for (const GLenum e : {GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T}) glTexParameteri(GL_TEXTURE_2D, e, GL_CLAMP_TO_EDGE);
+    }
+    glBindSampler(0, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_output_fbo);
+    glDisable(GL_SCISSOR_TEST);
+    set_logic_op_off();
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    g_gl_cull = 0;
+    glColorMask(1, 1, 1, 1);
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    // The page as large as fits, its own edges carried on to the window's.
+    const float k = std::min((float)g_win_w / w, (float)g_win_h / h);
+    const float mx = ((float)g_win_w / (k * w) - 1.0f) / 2, my = ((float)g_win_h / (k * h) - 1.0f) / 2;
+    glViewport(0, 0, g_win_w, g_win_h);
+    glUseProgram(prog);
+    glUniform1i(u_src, 0);
+    const float rect[4] = {-mx, -my, 1.0f + mx, 1.0f + my};
+    glUniform4fv(u_rect, 1, rect);
+    glBindVertexArray(g_copy_vao);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindVertexArray(g_vao);
+    glDisable(GL_BLEND);
+    gl_state_invalidate();
 }
 
 // The external framebuffers. A game whose EFB cannot hold a whole frame (anti-aliased,

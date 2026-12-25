@@ -28,6 +28,9 @@ class DiscImage:
             return
         self.f = open(path, 'rb')
         hdr = self.f.read(0x8000)
+        if hdr[0x440:0x448] == b'GCNJOIN1':   # english_disc.py: the original disc with a patch's data, as runtime/hw/di.cpp reads it
+            self._open_joined(path)
+            return
         if hdr[:4] == b'CISO':
             self.block = struct.unpack('<I', hdr[4:8])[0]
             self.map = {}
@@ -36,6 +39,26 @@ class DiscImage:
                 if present == 1:
                     self.map[i] = stored
                     stored += 1
+
+    def _open_joined(self, path):
+        self.f.seek(0x440)
+        h = self.f.read(32)
+        n = struct.unpack('<I', h[8:12])[0]
+        folder = os.path.dirname(os.path.abspath(path))
+        for name in os.listdir(folder):
+            original = os.path.join(folder, name)
+            if os.path.isfile(original):
+                with open(original, 'rb') as f:
+                    if f.read(6) == h[24:30]:
+                        break
+        else:
+            original = None      # the program itself is in this file; only the game's data needs the original disc
+        self.f.seek(0x460)
+        for _ in range(n):
+            start, end, at = struct.unpack('<3Q', self.f.read(24))
+            self.spans.append((start, end))
+            self.files.append((path if at >> 63 else original, at & ~(1 << 63)))
+        self.f = None
 
     def _open_tree(self, path):
         manifest = os.path.join(path, 'disc.manifest')
@@ -63,6 +86,8 @@ class DiscImage:
                 start, end = self.spans[i]
                 k = min(n, end - offset)
                 path, foff = self.files[i]
+                if path is None:
+                    raise SystemExit('error: this part needs the original disc image beside english.dat')
                 with open(path, 'rb') as f:
                     f.seek(foff + offset - start)
                     data = f.read(k)

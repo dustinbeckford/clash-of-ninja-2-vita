@@ -473,7 +473,7 @@ void debug_guard_dma(const char* what, uint32_t addr, uint32_t len) {
     if (!g_guard) return;
     // Main memory is mirrored at 0x0, 0x8 and 0xC; the locked cache at 0xE is not RAM.
     const bool ram = (addr >> 28) == 0x0 || (addr >> 28) == 0x8 || (addr >> 28) == 0xC;
-    const uint32_t a = addr & 0x01FFFFFFu, g = g_guard & 0x01FFFFFFu;
+    const uint32_t a = addr & DMA_MASK, g = g_guard & DMA_MASK;
     if (ram && g + 4 > a && g < a + len)
         fprintf(stderr, "[guard] %08X is inside %s to %08X, %X bytes\n", g_guard, what, addr, len);
     guard_check(what);

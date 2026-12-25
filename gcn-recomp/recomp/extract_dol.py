@@ -21,6 +21,8 @@ def main():
         sys.exit(f'error: {img_path} is disc {hdr[:6]!r}, not {expected_id!r}.\n'
                  'Note: only uncompressed .iso and .ciso images are supported; convert .rvz/.gcz first (see README).')
     dol_off = struct.unpack('>I', hdr[0x420:0x424])[0]
+    if hdr[0x18:0x1C] == b'\x5D\x1C\x9E\xA3':  # a Wii disc's offsets count words
+        dol_off <<= 2
     dh = img.read(dol_off, 0x100)
     offs = struct.unpack('>18I', dh[0x00:0x48])
     sizes = struct.unpack('>18I', dh[0x90:0xD8])

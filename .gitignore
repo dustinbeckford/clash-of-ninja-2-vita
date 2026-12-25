@@ -1,14 +1,11 @@
-# Made from the player's own disc: never publish any of it
-/game/
-/build/
+# Made from your own disc, or downloaded: never publish any of it
+/out/
+/deps/
 *.vpk
 *.iso
-*.gcm
-*.ciso
 *.dol
 symbols.txt
-
-/deps/
-/build.ninja
-/.ninja_*
+english.txt
+english.bin
+english.dat
 __pycache__/

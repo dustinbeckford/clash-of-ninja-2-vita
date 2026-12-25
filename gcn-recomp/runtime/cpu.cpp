@@ -77,9 +77,14 @@ void fatal(const char* fmt, ...) {
 // Memory: reserve 1GB, commit RAM at 0 and locked cache at 0x20000000.
 // ---------------------------------------------------------------------------
 #ifdef GCN_SMALL_MEM
+#ifdef GCN_WII
+// Half a megabyte more, for a read that runs past the end of the first memory's window.
+alignas(4096) uint8_t g_guest_ram[GCN_MEM2_BYTES + GCN_LC_OFF + LC_SIZE + 0x80000];
+#else
 alignas(4096) uint8_t g_guest_ram[GCN_LC_OFF + LC_SIZE];
+#endif
 void mem_init() {
-    g_mem = g_guest_ram;
+    g_mem = GCN_MEM;
     g_aram = (uint8_t*)calloc(1, ARAM_SIZE);
     if (!g_aram) fatal("no memory for the ARAM");
 }
@@ -103,6 +108,14 @@ void mem_init() {
     g_aram = (uint8_t*)calloc(1, ARAM_SIZE);
 }
 #endif
+
+void ram_dump(FILE* f) {
+    fwrite(phys_ptr(0), 1, MEM1_SIZE, f);
+#ifdef GCN_WII
+    if (sizeof(void*) == 8 && phys_room(0) > MEM1_SIZE) fseek(f, 0x10000000, SEEK_SET);   // GCN_SMALL_MEM writes them one after the other
+    fwrite(phys_ptr(0x10000000), 1, MEM2_SIZE, f);
+#endif
+}
 
 // ---------------------------------------------------------------------------
 // Indirect calls
@@ -153,10 +166,74 @@ bool recomp_is_function(uint32_t addr) {
     return !(addr & 3) && fn_lookup(addr) != nullptr;
 }
 
+#ifdef GCN_CALL_COST
+// A measuring build (tools/cost.sh): what every function called through a pointer costs, with all it calls. GCN_COST=<first>-<last> frame.
+#include "gx/render.h"
+#include <algorithm>
+#include <array>
+#include <map>
+#include <windows.h>
+static void counted_call(CPU* c, RecompFn fn, uint32_t addr) {
+    struct Cost { uint64_t all, self; uint32_t n; };
+    static std::map<std::pair<uint32_t, uint32_t>, Cost> costs;   // caller's place, function
+    static std::map<std::array<uint32_t, 6>, Cost> parts;             // object, its first word, part, render mode, shape flags, pass
+    static std::mutex m;
+    static uint32_t first = 0, last = 0;
+    static const bool on = getenv("GCN_COST") && sscanf(getenv("GCN_COST"), "%u-%u", &first, &last) == 2;
+    static thread_local uint64_t inner;
+    const uint32_t f = gx::g_frames_submitted.load();
+    static const char* skip = getenv("GCN_SKIP_PASS");                // <function that draws a part>,<pass>: left out from the start on
+    static uint32_t sf, sp;
+    static const bool skips = skip && sscanf(skip, "%x,%x", &sf, &sp) == 2;
+    if (skips && addr == sf && c->r[6] == sp) return;
+    if (!on || f < first) { fn(c); return; }
+    static bool done;
+    if (f >= last && !done) {
+        done = true;
+        std::lock_guard<std::mutex> l(m);
+        FILE* o = fopen("cost.txt", "w");
+        for (auto& [k, v] : costs) fprintf(o, "%08X %08X %.4f %.4f %.2f\n", k.first, k.second, v.all / 1e6 / (last - first), v.self / 1e6 / (last - first), (double)v.n / (last - first));
+        fclose(o);
+        o = fopen("parts.txt", "w");
+        for (auto& [k, v] : parts) fprintf(o, "%08X %08X %08X %08X %08X %08X %.4f %.2f\n", k[0], k[1], k[2], k[3], k[4], k[5], v.all / 1e6 / (last - first), (double)v.n / (last - first));
+        fclose(o); _Exit(0);
+    }
+    // GCN_COST_PARTS=<function of an object>,<function that draws a part (HSD_DObjDisp)>: parts.txt has one line for each part.
+    static uint32_t object, part;
+    static const bool split = getenv("GCN_COST_PARTS") && sscanf(getenv("GCN_COST_PARTS"), "%x,%x", &object, &part) == 2;
+    static thread_local uint32_t now[2];
+    std::array<uint32_t, 6> key{};
+    if (split && addr == object) { now[0] = c->r[3]; now[1] = c->r[4]; }
+    if (split && addr == part) {
+        const uint32_t d = c->r[3], mobj = mem_r32(d + 8), pobj = mem_r32(d + 12);
+        key = {now[0], now[1], d, mobj ? mem_r32(mobj + 4) : 0, pobj ? mem_r32(pobj + 12) : 0, c->r[6]};
+    }
+    static std::map<std::array<uint32_t, 3>, int> traced;   // GCN_COST_TRACE: who asked for a part (object, step, pass), once each
+    static const bool trace = getenv("GCN_COST_TRACE");
+    if (trace && key[2] && !traced[{key[0], key[1], key[5]}]++) {
+        fprintf(stderr, "[part] %08X %X pass %08X:", key[0], key[1], key[5]);
+        for (uint32_t sp = c->r[1], i = 0; i < 14 && sp >= 0x80000000u && sp < 0x81800000u; i++) { fprintf(stderr, " %08X", mem_r32(sp + 4)); sp = mem_r32(sp); }
+        fprintf(stderr, "\n");
+    }
+    const uint32_t from = c->lr;
+    const uint64_t outer = inner; inner = 0;
+    ULONG64 a, b;
+    QueryThreadCycleTime(GetCurrentThread(), &a);
+    fn(c);
+    QueryThreadCycleTime(GetCurrentThread(), &b);
+    const uint64_t all = b - a;
+    { std::lock_guard<std::mutex> l(m); Cost& k = costs[{from, addr}]; k.all += all; k.self += all - std::min<uint64_t>(all, inner); k.n++; if (key[2]) { Cost& p = parts[key]; p.all += all; p.n++; } }
+    inner = outer + all;
+}
+#define CALL(fn, c, addr) counted_call(c, fn, addr)
+#else
+#define CALL(fn, c, addr) fn(c)
+#endif
+
 extern "C" void call_indirect(CPU* c, uint32_t addr) {
     if (!(addr & 3)) {
         RecompFn fn = fn_lookup(addr);
-        if (fn) { fn(c); return; }
+        if (fn) { CALL(fn, c, addr); return; }
         // In a module the game loaded: at its canonical address, once bound.
         uint32_t canon = modules_canon(addr);
         if (canon == addr && modules_bind(addr)) canon = modules_canon(addr);
@@ -168,7 +245,7 @@ extern "C" void call_indirect(CPU* c, uint32_t addr) {
     // GCN_RAM_DUMP=<path>: the guest RAM at this failure, for finding out what the code at
     // `addr` is and where it came from.
     if (const char* path = getenv("GCN_RAM_DUMP")) {
-        if (FILE* f = fopen(path, "wb")) { fwrite(g_mem, 1, RAM_SIZE, f); fclose(f); }
+        if (FILE* f = fopen(path, "wb")) { ram_dump(f); fclose(f); }
     }
     fatal("call_indirect: no function at %08X (lr=%08X)", addr, c->lr);
 }
@@ -289,6 +366,9 @@ extern "C" void hle_mtspr(CPU* c, uint32_t spr, uint32_t v) {
             uint32_t len = ((dmau & 0x1F) << 2) | ((v >> 2) & 3);
             if (len == 0) len = 128;
             uint32_t mem = dmau & ~0x1Fu, lc = v & ~0x1Fu;
+#ifdef GCN_WII
+            if (mem < 0x80000000u) mem |= 0x80000000u;  // physical, so MEM2 is at 0x10000000
+#endif
             if (v & 0x10) memcpy(HOST_W(lc), HOST(mem), len * 32);   // load: mem -> LC
             else { memcpy(HOST_W(mem), HOST(lc), len * 32); debug_guard_dma("locked-cache DMA", mem, len * 32); debug_guest_check("after locked-cache DMA"); }  // store: LC -> mem
             spr_ref(c, spr) &= ~2u;

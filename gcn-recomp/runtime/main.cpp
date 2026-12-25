@@ -11,6 +11,10 @@
 #include "vr_game.h"
 #include "telemetry.h"
 #include "record.h"
+#include "settings.h"
+#if __has_include("game.h")
+#include "game.h"
+#endif
 #ifdef GCN_OPENXR
 #include "xr_desktop.h"
 #endif
@@ -24,6 +28,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
 #include <string>
 #include <thread>
 #include <vector>
@@ -114,7 +119,7 @@ static void on_interrupt() {
     if (const char* path = getenv("GCN_RAM_DUMP")) {
         FILE* f = fopen(path, "wb");
         if (!f) perror("GCN_RAM_DUMP");
-        else { fwrite(g_mem, 1, RAM_SIZE, f); fclose(f); fprintf(stderr, "RAM written to %s\n", path); }
+        else { ram_dump(f); fclose(f); fprintf(stderr, "RAM written to %s\n", path); }
     }
     plat_watchdog(2, 2);  // never hang in here (stdio locks may be held by other threads)
     input_log_end();
@@ -125,7 +130,7 @@ static void on_interrupt() {
 
 static void on_fault(const void* fault_addr, int code) {
     if (const char* path = getenv("GCN_RAM_DUMP")) {
-        if (FILE* f = fopen(path, "wb")) { fwrite(g_mem, 1, RAM_SIZE, f); fclose(f); fprintf(stderr, "RAM written to %s\n", path); }
+        if (FILE* f = fopen(path, "wb")) { ram_dump(f); fclose(f); fprintf(stderr, "RAM written to %s\n", path); }
     }
     uintptr_t a = (uintptr_t)fault_addr;
     if (a >= (uintptr_t)g_mem && a < (uintptr_t)g_mem + 0x40000000)
@@ -185,14 +190,48 @@ static void merge_keyboard(PadState& p) {
     }
 }
 
+// The buttons a player knows from their own console: the letters where a pad has the game's letters on it, else the places of a
+// GameCube pad's buttons. AUTO goes by the controller that is connected.
+enum Scheme { AUTO, KEYBOARD, PLAYSTATION, XBOX, GAMECUBE, SWITCH };
+static int g_scheme = AUTO;
+static bool named(SDL_GameController* c, const char* part) { const char* n = c ? SDL_GameControllerName(c) : nullptr; return n && strstr(n, part); }
+static int scheme_of(SDL_GameController* c) {
+    if (g_scheme != AUTO) return g_scheme;
+    if (!c) return KEYBOARD;
+    switch (SDL_GameControllerGetType(c)) {
+        case SDL_CONTROLLER_TYPE_PS3: case SDL_CONTROLLER_TYPE_PS4: case SDL_CONTROLLER_TYPE_PS5: return PLAYSTATION;
+        case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO: return SWITCH;
+        default: return named(c, "GameCube") ? GAMECUBE : XBOX;
+    }
+}
+// Its south, east, west and north button as the game's.
+static const uint16_t* face_buttons(SDL_GameController* c) {
+    static const uint16_t places[4] = {PAD_A, PAD_X, PAD_B, PAD_Y}, letters[4] = {PAD_A, PAD_B, PAD_X, PAD_Y}, nintendo[4] = {PAD_B, PAD_A, PAD_Y, PAD_X};
+    const int s = scheme_of(c);
+    // SDL already goes by the letters on Nintendo's own pads.
+    if (c && (SDL_GameControllerGetType(c) == SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO || named(c, "GameCube"))) return s == PLAYSTATION ? places : letters;
+    return s == XBOX ? letters : s == SWITCH ? nintendo : places;
+}
+static void show_buttons() {   // on the settings page
+    using settings::Pad;
+    switch (scheme_of(g_ctrl[0])) {
+        case PLAYSTATION: settings::buttons(Pad::PLAYSTATION, {"Cross", "Square", "Circle", "Triangle", "R1", "L2", "R2", "Options"}); break;
+        case XBOX: settings::buttons(Pad::XBOX, {"A", "B", "X", "Y", "RB", "LT", "RT", "Menu"}); break;
+        case GAMECUBE: settings::buttons(Pad::GAMECUBE, {"A", "B", "X", "Y", "Z", "L", "R", "Start"}); break;
+        case SWITCH: settings::buttons(Pad::SWITCH, {"A", "B", "X", "Y", "R", "ZL", "ZR", "+"}); break;
+        default: settings::buttons(Pad::KEYS, {"X", "Z", "C", "S", "D", "Q", "W", "Enter"});
+    }
+}
+
 static void merge_controller(int pad, PadState& p) {
     SDL_GameController* c = g_ctrl[pad];
     if (c) {
         auto b = [&](SDL_GameControllerButton btn) { return SDL_GameControllerGetButton(c, btn); };
-        if (b(SDL_CONTROLLER_BUTTON_A)) p.buttons |= PAD_A;
-        if (b(SDL_CONTROLLER_BUTTON_X)) p.buttons |= PAD_B;
-        if (b(SDL_CONTROLLER_BUTTON_B)) p.buttons |= PAD_X;
-        if (b(SDL_CONTROLLER_BUTTON_Y)) p.buttons |= PAD_Y;
+        const uint16_t* face = face_buttons(c);
+        if (b(SDL_CONTROLLER_BUTTON_A)) p.buttons |= face[0];
+        if (b(SDL_CONTROLLER_BUTTON_B)) p.buttons |= face[1];
+        if (b(SDL_CONTROLLER_BUTTON_X)) p.buttons |= face[2];
+        if (b(SDL_CONTROLLER_BUTTON_Y)) p.buttons |= face[3];
         if (b(SDL_CONTROLLER_BUTTON_START)) p.buttons |= PAD_START;
         if (b(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)) p.buttons |= PAD_Z;
         if (b(SDL_CONTROLLER_BUTTON_DPAD_UP)) p.buttons |= PAD_UP;
@@ -222,9 +261,10 @@ static void merge_controller(int pad, PadState& p) {
 }
 
 // The pad's rumble motor on its controller, renewed while it runs.
+static bool g_rumble = true;
 static void update_rumble(int pad) {
     static bool rumbling[4];
-    const bool motor = pad_motor(pad);
+    const bool motor = g_rumble && pad_motor(pad);
     if (g_ctrl[pad] && (motor || rumbling[pad]))
         SDL_GameControllerRumble(g_ctrl[pad], motor ? 0x6000 : 0, motor ? 0xA000 : 0, motor ? 200 : 0);
     rumbling[pad] = motor;
@@ -284,6 +324,8 @@ static void update_pad() {
         if (g_ctrl[pad]) merge_controller(pad, p);
         input_map_apply(pad, p);
         if (pad == 0) input_script_apply(p);
+        if (pad == 0) { show_buttons(); settings::input(p); }
+        else if (settings::is_open()) { p = PadState{}; p.connected = true; }
         update_rumble(pad);
         pad_set_state(pad, p);
     }
@@ -300,7 +342,136 @@ static void set_fullscreen(bool on) {
     if (!g_window) return;
     g_fullscreen = on;
     SDL_SetWindowFullscreen(g_window, on ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+    settings::set("fullscreen", on);
 }
+
+// The first disc image in rom/ whose disc ID is `id`, under any name.
+bool di_wanted_form(PlatFile* f, const char* id);   // hw/di.cpp
+static std::string find_rom(const char* id) {
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it("rom", ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_regular_file(ec)) continue;
+        uint8_t h[6] = {};
+        PlatFile* f = plat_open_read(it->path().string().c_str());
+        bool ok = f && plat_read_at(f, 0, h, 6);
+        if (ok && !memcmp(h, "CISO", 4)) ok = plat_read_at(f, 0x8000, h, 6);
+        ok = ok && !memcmp(h, id, 6) && di_wanted_form(f, id);
+        if (f) plat_close(f);
+        if (ok) return it->path().string();
+    }
+    return {};
+}
+#ifndef GAME_TEXT_DISC   // where only the text differs: the disc with the other text
+#define GAME_TEXT_DISC GAME_VOICES
+#endif
+#ifdef GAME_REGION
+static std::string other_exe, other_disc;   // the program and the disc of the other language's text, when they are there
+static void find_other_text(char** argv) {
+    other_exe = (std::filesystem::path(argv[0]).parent_path() / GAME_OTHER_PROGRAM).string();
+    other_disc = find_rom(GAME_TEXT_DISC);
+}
+// Starts it with the options as they were given.
+static void start_other_text(char** args) {
+    putenv(const_cast<char*>("GCN_DISC2="));   // the other disc is another one there
+    static std::vector<std::string> kept = {other_exe};
+    for (char** a = args + 1; *a; a++) if (**a == '-') kept.push_back(*a);
+    kept.push_back(other_disc);
+    static std::vector<char*> a;
+    for (std::string& s : kept) a.push_back(s.data());
+    a.push_back(nullptr);
+    plat_relaunch(a.data());
+}
+#endif
+
+// The rows of the settings page (settings.h) on a computer. The language rows come first and only where there is a choice.
+extern std::atomic<int> g_audio_volume;
+bool voices_there();
+void voices_choose(bool other);
+static int g_scale_asked;   // --scale=: for this run, over what was chosen before
+static void settings_rows(char** argv) {
+    using settings::add;
+    using settings::Row;
+#ifdef GAME_REGION        // 0 English, 1 Japanese: this program's own language; the other's program and disc are named beside it
+    static const std::vector<std::string> languages = {"English", "Japanese"};
+    if (!other_disc.empty() && plat_readable(other_exe.c_str()))
+        add({"text", "Language", "Text", "The language of the menus, the story and everything written.", languages, GAME_REGION, nullptr, true, true});
+    if (voices_there())
+        add({"voices", "Language", "Voices", "The voices of the fighters, the announcer and the story.", languages, GAME_REGION,
+             [](int v) { voices_choose(v != GAME_REGION); }, false, true});
+    // With one disc: what the other one would add, and where it goes.
+#ifndef GAME_OTHER_DISC
+#define GAME_OTHER_DISC (GAME_REGION ? "English disc image" : "Japanese disc image")
+#endif
+    static const std::string hint = std::string("To choose ") + languages[1 - GAME_REGION] + " as well, put " + (GAME_OTHER_DISC[0] == 'e' ? "the " : "your own ") + GAME_OTHER_DISC + " into the rom folder beside the game. Its file name does not matter.";
+    if (other_disc.empty()) {
+        add({"text1", "Language", "Text", hint, {languages[GAME_REGION]}, 0, [](int) {}});
+#ifdef GAME_VOICES
+        add({"voices1", "Language", "Voices", hint, {languages[GAME_REGION]}, 0, [](int) {}});
+#endif
+    }
+#endif
+#ifdef GAME_TRANSLATED   // the disc has Japanese text only; English is put in as it is drawn
+    add({"translation", "Language", "Text", GAME_TRANSLATED, {"English", "Japanese"}, 0, [](int v) { g_translated = v == 0; }});
+#endif
+#ifdef GAME_LANGUAGES    // the disc's own languages: {"English", '1'}, ... as the console's menu numbers them
+    static const struct { const char* name; char number; } table[] = {GAME_LANGUAGES};
+    std::vector<std::string> names;
+    for (const auto& l : table) names.push_back(l.name);
+    add({"language", "Language", "Text", "The language of the menus, the story and everything written.", names, 0, [](int v) {
+             static bool first = true;     // the game asks once, at its start: a later change waits for the next one
+             static char e[] = "GCN_LANGUAGE=0";
+             if (first && !getenv("GCN_LANGUAGE")) { e[sizeof e - 2] = table[v].number; putenv(e); }
+             first = false;
+         }, false, true});
+#endif
+    static char** args;
+    args = argv;
+    settings::on_restart([] {
+#ifdef GAME_REGION
+        if (settings::value("text", GAME_REGION) != GAME_REGION) {
+            start_other_text(args);
+        }
+#endif
+        plat_relaunch(args);
+    });
+    static const std::vector<std::string> no_yes = {"Off", "On"};
+    // Window sizes in the picture's own shape, as many as the screen has room for.
+    static std::vector<int> widths;
+    std::vector<std::string> sizes;
+    SDL_Rect screen{0, 0, 1280, 960};
+    SDL_GetDisplayUsableBounds(SDL_GetWindowDisplayIndex(g_window), &screen);
+    int now_w = 0, now_h = 0, pick = 0;
+    SDL_GetWindowSize(g_window, &now_w, &now_h);
+    for (int w : {640, 800, 960, 1280, 1600, 1920, 2560, 3840}) {
+        const int h = w * SCREEN_H / SCREEN_W;
+        if (!widths.empty() && (w > screen.w || h > screen.h)) break;
+        widths.push_back(w);
+        sizes.push_back(std::to_string(w) + " × " + std::to_string(h));
+        if (w <= now_w) pick = (int)widths.size() - 1;
+    }
+    add({"fullscreen", "Picture", "Full screen", "Fills the whole screen. F11 does the same at any time.", no_yes, g_fullscreen, [](int v) { if ((v != 0) != g_fullscreen) set_fullscreen(v != 0); }});
+    add({"window", "Picture", "Window size", "The size of the window when it is not full screen.", sizes, pick, [](int v) {
+             SDL_SetWindowSize(g_window, widths[v], widths[v] * SCREEN_H / SCREEN_W);
+             SDL_SetWindowPosition(g_window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+         }});
+    add({"scale", "Picture", "Sharpness", "How finely the game is drawn. 1x is the console's own picture; higher needs a stronger graphics card.",
+         {"1x", "2x", "3x", "4x", "5x", "6x"}, 1, [](int v) { gx::render_set_internal_scale(g_scale_asked ? g_scale_asked : v + 1); g_scale_asked = 0; }});
+    static auto picture = [] { gx::render_set_picture(settings::value("shape") == 1, settings::value("filter") == 1); };
+    add({"shape", "Picture", "Picture shape", "Original keeps the console's shape. Fill stretches the picture over the whole window.", {"Original", "Fill"}, 0, [](int) { picture(); }});
+    add({"filter", "Picture", "Picture edges", "Smooth softens the edges of the picture's dots, Sharp shows them as they are.", {"Smooth", "Sharp"}, 0, [](int) { picture(); }});
+    add({"vsync", "Picture", "Screen sync", "Stops the picture from tearing. Turn it off for the quickest response to the buttons.", no_yes, 0, [](int v) { SDL_GL_SetSwapInterval(v); }});
+    picture();
+    std::vector<std::string> percent;
+    for (int v = 0; v <= 100; v += 10) percent.push_back(std::to_string(v) + "%");
+    add({"volume", "Sound and controls", "Volume", "Everything the game plays. Music and effects have their own settings in the game's Options.", percent, 10, [](int v) { g_audio_volume = v * 10; }});
+    add({"controls", "Sound and controls", "Buttons", "The controller whose buttons you know. Automatic goes by the one that is connected. The keyboard always works too.",
+         {"Automatic", "PC keyboard", "PlayStation", "Xbox", "Nintendo GameCube", "Nintendo Switch"}, AUTO, [](int v) { g_scheme = v; show_buttons(); }, false, false, true});
+    add({"rumble", "Sound and controls", "Vibration", "Lets the controller vibrate when the game asks for it.", no_yes, 1, [](int v) { g_rumble = v != 0; }});
+}
+#ifndef GAME_VOICES
+bool voices_there() { return false; }
+void voices_choose(bool) {}
+#endif
 
 // The window's events. False once the user has asked to quit.
 static bool pump_events() {
@@ -312,6 +483,8 @@ static bool pump_events() {
         else if (e.type == SDL_CONTROLLERDEVICEADDED) open_controller(e.cdevice.which);
         else if (e.type == SDL_CONTROLLERDEVICEREMOVED) close_controller(e.cdevice.which);
         else if (e.type == SDL_KEYDOWN && e.key.keysym.scancode == SDL_SCANCODE_ESCAPE) running = false;
+        else if (e.type == SDL_KEYDOWN && e.key.repeat == 0 &&
+                 e.key.keysym.scancode == SDL_SCANCODE_F1) { if (settings::is_open()) settings::close(); else settings::request_open(); }
         else if (e.type == SDL_KEYDOWN && e.key.repeat == 0 &&
                  (e.key.keysym.scancode == SDL_SCANCODE_F11 ||
                   (e.key.keysym.scancode == SDL_SCANCODE_RETURN && (e.key.keysym.mod & KMOD_ALT))))
@@ -332,7 +505,8 @@ int main(int argc, char** argv) {
     // Default: what the build was configured with, else the first image in ./rom, else the
     // tree tools/extract_disc.py made there.
     std::string iso_default = GCN_DEFAULT_ISO;
-    if (!plat_readable(iso_default.c_str())) iso_default = plat_find_file("rom", ".iso");
+    if (!plat_readable(iso_default.c_str())) iso_default = find_rom(GCN_DISC_ID);
+    if (iso_default.empty()) iso_default = plat_find_file("rom", ".iso");
     if (iso_default.empty()) iso_default = plat_find_file("rom", ".ciso");
     if (iso_default.empty() && plat_is_dir("rom/disc")) iso_default = "rom/disc";
     const char* iso = iso_default.c_str();
@@ -376,7 +550,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--fast")) fast = true;
         else if (!strcmp(argv[i], "--cull-swap")) gx::g_cull_swap = true;
         else if (!strcmp(argv[i], "--fullscreen")) fullscreen = true;
-        else if (!strncmp(argv[i], "--scale=", 8)) scale = atoi(argv[i] + 8);
+        else if (!strncmp(argv[i], "--scale=", 8)) scale = g_scale_asked = atoi(argv[i] + 8);
         else if (!strncmp(argv[i], "--dump-dir=", 11)) gx::g_dump_dir = argv[i] + 11;
         else if (!strncmp(argv[i], "--dump-every=", 13)) gx::g_dump_every = atoi(argv[i] + 13);
         else if (argv[i][0] != '-') iso = argv[i];
@@ -398,6 +572,12 @@ int main(int argc, char** argv) {
     }
 #endif
 
+#ifdef GAME_REGION
+    // The language that was chosen last time, whichever program the shortcut names.
+    find_other_text(argv);
+    settings::load("saves/settings.txt");
+    if (settings::value("text", GAME_REGION) == !GAME_REGION && !other_disc.empty() && plat_readable(other_exe.c_str())) start_other_text(argv);
+#endif
     if (!plat_readable(iso)) {
         fprintf(stderr, "No game disc found. Put your " GCN_GAME_TITLE " .iso or .ciso in rom/, or run\n"
                         "tools/extract_disc.py on it once and keep the tree it makes in rom/disc.\n");
@@ -486,15 +666,15 @@ int main(int argc, char** argv) {
     // Open at the size the game wants, shrunk to fit the display. 1280x960 is taller than
     // a 1280x800 Steam Deck screen, and the game would start with its bottom edge off it.
     // The renderer letterboxes to 4:3 whatever the window is, so the fit keeps the aspect.
-    int win_w = 1280, win_h = 960;
+    int win_w = 1280, win_h = 1280 * SCREEN_H / SCREEN_W;
     SDL_Rect usable;
     if (SDL_GetDisplayUsableBounds(0, &usable) == 0 && usable.w > 0 && usable.h > 0 &&
         (win_w > usable.w || win_h > usable.h)) {
         win_w = usable.w;
-        win_h = win_w * 3 / 4;
+        win_h = win_w * SCREEN_H / SCREEN_W;
         if (win_h > usable.h) {
             win_h = usable.h;
-            win_w = win_h * 4 / 3;
+            win_w = win_h * SCREEN_W / SCREEN_H;
         }
     }
     SDL_Window* win = SDL_CreateWindow(GCN_APP_LABEL, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
@@ -557,7 +737,16 @@ int main(int argc, char** argv) {
 
     audio_open();
 
+#ifdef GAME_VOICES
+    if (const std::string other = find_rom(GAME_VOICES); !other.empty() && !getenv("GCN_DISC2")) {
+        static std::string set;   // putenv keeps the text
+        set = "GCN_DISC2=" + other;
+        putenv(set.data());
+    }
+#endif
     uint32_t entry = boot_load(iso);
+    settings::load("saves/settings.txt");
+    settings_rows(argv);
     threads_start_boot(entry);
 
     bool running = true;
@@ -619,6 +808,21 @@ int main(int argc, char** argv) {
                 int rw, rh;
                 SDL_GL_GetDrawableSize(win, &rw, &rh);
                 record::frame(0, rw, rh);
+            }
+            if (settings::is_open()) {
+                bool changed;
+                const uint32_t* page = settings::image(&changed);
+                gx::render_overlay(page, settings::W, settings::H, changed);
+                // With --dump-every, the window as the player sees it as well.
+                if (gx::g_dump_dir && gx::g_dump_every && gx::present_count() % gx::g_dump_every == 0) {
+                    std::vector<uint8_t> px((size_t)dw * dh * 4);
+                    glReadPixels(0, 0, dw, dh, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+                    char name[256];
+                    snprintf(name, sizeof name, "%s/page_%05u.png", gx::g_dump_dir, gx::present_count());
+                    std::vector<uint8_t> up(px.size());
+                    for (int y = 0; y < dh; y++) memcpy(&up[(size_t)y * dw * 4], &px[(size_t)(dh - 1 - y) * dw * 4], (size_t)dw * 4);
+                    write_png(name, up.data(), dw, dh);
+                }
             }
             SDL_GL_SwapWindow(win);
             frames++;

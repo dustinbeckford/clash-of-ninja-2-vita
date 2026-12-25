@@ -4,7 +4,7 @@
 Usage: recomp.py <main.dol> <dtk symbols.txt> <outdir> <tables dir> [<mods codes file>]
 
 The tables directory holds the per-game steering files: names.txt, hle.txt,
-patches.txt, special_calls.txt, idle.txt and steps.txt (any may be absent).
+patches.txt, special_calls.txt, idle.txt, steps.txt and escapes.txt (any may be absent).
 
 The optional mods codes file is the words a mod's Gecko codes write into the game's code
 (`mods.code` beside the extracted disc, written by the launcher): they are laid over the
@@ -313,6 +313,15 @@ def main():
                     g.labels.add(t)
                     stats['mid_entries'] += 1
 
+    # A switch whose function was cut in pieces (a mod's code jumps into the middle of it): its bctr is in
+    # another piece than the case, and call_indirect has to find the case.
+    for f in funcs:
+        if f.jt_targets and not any(dol.read32(pc) == 0x4E800420 for pc in range(f.addr, f.end, 4)):
+            for t in sorted(f.jt_targets):
+                if t not in f.entries:
+                    f.entries.append(t)
+                    stats['cut_cases'] += 1
+
     for f in funcs:
         if f.name in hle:
             f.hle = True
@@ -350,7 +359,21 @@ def main():
             s += f'{cname(t)}(c);'
         else:
             s += f'call_indirect(c, 0x{t:08X}u);'
-        return s
+        return s + (escaped(pc) if link else '')
+
+    # escapes.txt, not empty: some of this program's functions drop their caller and return
+    # to the caller's caller (code patched in by a mod). A blr goes where lr points, so a call
+    # that comes back with another lr did not return to here: go on returning.
+    path = os.path.join(tables, 'escapes.txt')
+    escapes = bool(load_kv(path)) if os.path.exists(path) else False
+
+    def escaped(pc):
+        return f' if (c->lr != 0x{pc + 4:08X}u && c->ctr != 0x{pc + 4:08X}u) RET();' if escapes else ''
+
+    # mflr rX; mtctr rX; mtlr rY; bctr: a helper that gives its caller an older lr back and returns through ctr.
+    def ctr_return(pc):
+        a, b, m = (dol.read32(pc - k) or 0 for k in (12, 8, 4))
+        return (a & 0xFC1FFFFF == 0x7C0802A6 and b == a + 0x10100 and m & 0xFC1FFFFF == 0x7C0803A6)
 
     special_calls = load_kv(os.path.join(tables, 'special_calls.txt'))
     # idle.txt: addresses of backward branches that are the OS's "nothing to run" spin
@@ -458,15 +481,17 @@ def main():
             elif br.kind == 'blr':
                 if br.link:
                     s += f'{{ uint32_t t = c->lr; c->lr = 0x{pc + 4:08X}u; '
-                    s += f'if ({cond}) call_indirect(c, t); }}' if cond else 'call_indirect(c, t); }'
+                    s += f'if ({cond}) {{ call_indirect(c, t);{escaped(pc)} }} }}' if cond else f'call_indirect(c, t);{escaped(pc)} }}'
                 elif cond:
                     s += f'if ({cond}) RET();'
                 else:
                     s += 'RET();'
                     last_uncond = True
             elif br.kind == 'bctr':
-                if br.link:
-                    body = f'{{ uint32_t t = c->ctr; c->lr = 0x{pc + 4:08X}u; call_indirect(c, t); }}'
+                if not br.link and pc >= f.addr + 12 and ctr_return(pc):
+                    body = 'RET();'
+                elif br.link:
+                    body = f'{{ uint32_t t = c->ctr; c->lr = 0x{pc + 4:08X}u; call_indirect(c, t);{escaped(pc)} }}'
                 else:
                     # A module's own labels are at canonical addresses; the game's ctr holds
                     # the address where it loaded the module.

@@ -439,8 +439,9 @@ static std::unordered_map<uint32_t, EfbCopyEntry> g_efb_copies;  // by address
 // rewrites the region and costs a few kilobytes a frame per copy.
 static uint64_t efb_copy_fingerprint(uint32_t addr, uint32_t w, uint32_t h) {
     uint32_t n = w * h / 2;
-    if (addr >= RAM_SIZE) return 0;
-    if (n > RAM_SIZE - addr) n = RAM_SIZE - addr;
+    const uint32_t room = phys_room(addr);
+    if (!room) return 0;
+    if (n > room) n = room;
     const uint8_t* p = mem_ptr(0x80000000u | addr);
     const uint32_t head = n < 4096 ? n : 4096;
     uint64_t h64 = hash_bytes(p, head, n);
@@ -471,7 +472,7 @@ struct EfbCopyId {
 static std::unordered_map<EfbCopyIdKey, EfbCopyId, EfbCopyIdKeyHash> g_efb_copy_ids;
 
 uint32_t texture_register_efb_copy(uint32_t addr, uint32_t w, uint32_t h, uint32_t fmt) {
-    addr &= 0x03FFFFFF;
+    addr &= PHYS_MASK;
     auto it = g_efb_copies.find(addr);
     if (it != g_efb_copies.end() && it->second.w == w && it->second.h == h && it->second.fmt == fmt) {
         it->second.last_frame = it->second.checked_frame = g_frame_counter;
@@ -559,7 +560,7 @@ static void efb_copy_palette(const TexParams& p, uint32_t copy_fmt, TexLookup& r
 }
 
 TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData>>& new_textures) {
-    uint32_t addr = p.addr & 0x03FFFFFF;
+    uint32_t addr = p.addr & PHYS_MASK;
     // EFB copies at this address take priority (the copy isn't written back to RAM),
     // unless the RAM there has changed since, which means the copy has been replaced.
     static const bool hash_always = getenv("GCN_TEXHASH_ALWAYS") != nullptr;
@@ -601,7 +602,7 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
         w = w > 1 ? w / 2 : 1;
         h = h > 1 ? h / 2 : 1;
     }
-    if (addr + total > RAM_SIZE) return {0, false};
+    if (total > phys_room(addr)) return {0, false};
     const uint8_t* src = phys_ptr(addr);
 
     // The texels are checked once per frame, on the assumption that the game does not
@@ -670,7 +671,7 @@ TexLookup texture_lookup(const TexParams& p, std::vector<std::shared_ptr<TexData
     return {td->id, false};
 }
 
-void texture_invalidate_efb_copy(uint32_t addr) { g_efb_copies.erase(addr & 0x03FFFFFF); }
+void texture_invalidate_efb_copy(uint32_t addr) { g_efb_copies.erase(addr & PHYS_MASK); }
 
 // Decoded textures let go of, for the renderer (Batch::dead_textures). EFB copies are not
 // here: the renderer makes their GL textures itself and ages them itself.

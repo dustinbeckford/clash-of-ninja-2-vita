@@ -1,4 +1,7 @@
 // DVD Interface: command execution against the disc, incl. audio stream commands.
+#if __has_include("game.h")
+#include "game.h"
+#endif
 #include "../gx/render.h"
 #include "../runtime.h"
 #include "../platform.h"
@@ -9,9 +12,12 @@ static bool g_busy;
 #include "dtk.h"
 #include "patch.h"
 #include <algorithm>
+#include <dirent.h>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 // The disc is either an image -- a plain .iso, or a CISO: a 0x8000-byte header, "CISO", a
@@ -26,7 +32,23 @@ struct DiscExtent {
     uint64_t file_off;     // where those bytes begin in the file
     uint64_t available;    // bytes the file holds; the rest of the extent reads as zero
     PlatFile* f;
+    std::string path;      // set while the file has not been opened: it is on first use
 };
+#ifdef GCN_WII
+// A Wii disc holds over ten thousand files, and opening each one up front takes a minute
+// where a virus scanner looks at every open.
+static PlatFile* extent_file(const DiscExtent& e) {
+    static std::mutex m;
+    static std::unordered_map<std::string, PlatFile*> open;
+    if (e.path.empty()) return e.f;
+    std::lock_guard<std::mutex> lk(m);
+    PlatFile*& f = open[e.path];
+    if (!f) f = plat_open_read(e.path.c_str());
+    return f;
+}
+#else
+static PlatFile* extent_file(const DiscExtent& e) { return e.f; }
+#endif
 // One disc, read either from such a tree or from an image. A patch decodes against the same
 // tree the game reads from, so one of these serves both.
 struct Disc {
@@ -71,7 +93,7 @@ bool Disc::read(uint64_t offset, void* dst, uint32_t len) const {
             uint32_t n;
             if (e) {
                 n = (uint32_t)std::min<uint64_t>(len - done, e->end - offset);
-                if (!plat_read_at(e->f, e->file_off + (offset - e->start), p + done, n)) return false;
+                if (!plat_read_at(extent_file(*e), e->file_off + (offset - e->start), p + done, n)) return false;
             } else {
                 if (offset >= size) return false;
                 const uint64_t next = index < extents.size() ? extents[index].start : size;
@@ -147,13 +169,17 @@ static bool di_open_tree(const char* dir, Disc* disc, std::string* error) {
             continue;
         trim_line_end(path);
         std::string full = std::string(dir) + "/" + path;
+#ifdef GCN_WII
+        disc->extents.push_back(DiscExtent{start, start + size, file_off, size, nullptr, full});
+        continue;
+#endif
         PlatFile* f = plat_open_read(full.c_str());
         if (!f) {
             fclose(m);
             *error = "cannot open " + full + " (" + manifest + ")";
             return false;
         }
-        disc->extents.push_back(DiscExtent{start, start + size, file_off, size, f});
+        disc->extents.push_back(DiscExtent{start, start + size, file_off, size, f, {}});
     }
     unsigned long long image_size = 0;
     rewind(m);
@@ -179,11 +205,62 @@ static bool di_open_tree(const char* dir, Disc* disc, std::string* error) {
     return true;
 }
 
+// A joined disc: a patched disc that is only what the patch adds, with the places where the rest lies in the original disc
+// (made by english_disc.py). It begins with the patched disc's header, and at 0x440 has "GCNJOIN1", the number of entries, 4
+// zero bytes, the disc's size (8), the original's ID (8); then entries of start, end and offset, where the offset's top bit
+// says that the bytes are in this file. The original, a plain .iso under any name, lies in the same folder.
+static const char JOIN_MAGIC[] = "GCNJOIN1";
+
+// Super Clash of Ninja 4 is played from the original disc: only its joined form is taken, not the whole patched disc.
+bool di_wanted_form(PlatFile* f, const char* id) {
+    char magic[8] = {};
+    return memcmp(id, "SG4JDA", 6) || (plat_read_at(f, 0x440, magic, 8) && !memcmp(magic, JOIN_MAGIC, 8));
+}
+
+static bool di_open_joined(const char* path, PlatFile* own, Disc* disc, std::string* error) {
+    uint8_t h[32];
+    if (!plat_read_at(own, 0x440, h, sizeof(h))) return false;
+    uint32_t n; uint64_t size;
+    memcpy(&n, h + 8, 4); memcpy(&size, h + 16, 8);
+    std::string folder = path;
+    const size_t slash = folder.find_last_of("/\\");
+    folder = slash == std::string::npos ? std::string(".") : folder.substr(0, slash);
+    PlatFile* original = nullptr;
+    if (DIR* d = opendir(folder.c_str())) {
+        while (dirent* e = original ? nullptr : readdir(d)) {
+            if (e->d_name[0] == '.') continue;
+            PlatFile* f = plat_open_read((folder + "/" + e->d_name).c_str());
+            char id[6];
+            if (f && plat_read_at(f, 0, id, 6) && !memcmp(id, h + 24, 6)) original = f;
+            else if (f) plat_close(f);
+        }
+        closedir(d);
+    }
+    if (!original) {
+        *error = std::string(path) + " needs the original disc image beside it, as a plain .iso: " + std::string((const char*)h + 24, 6);
+        return false;
+    }
+    std::vector<uint64_t> t((size_t)n * 3);
+    if (n > 100000 || !plat_read_at(own, 0x460, t.data(), n * 24)) { *error = std::string(path) + " is damaged"; return false; }
+    for (uint32_t i = 0; i < n; i++) {
+        const uint64_t s = t[i * 3], e = t[i * 3 + 1], at = t[i * 3 + 2];
+        disc->extents.push_back(DiscExtent{s, e, at & ~(1ull << 63), e - s, at >> 63 ? own : original, {}});
+    }
+    disc->size = size;
+    return true;
+}
+
 // Opens an image as a disc: a plain .iso, or the CISO form of one.
 static bool di_open_image(const char* path, Disc* disc, std::string* error) {
     disc->image = plat_open_read(path);
     if (!disc->image) {
         *error = std::string("cannot open the disc image ") + path;
+        return false;
+    }
+    char join[8];
+    if (plat_read_at(disc->image, 0x440, join, 8) && !memcmp(join, JOIN_MAGIC, 8)) return di_open_joined(path, disc->image, disc, error);
+    if (plat_read_at(disc->image, 0, join, 6) && !di_wanted_form(disc->image, join)) {
+        *error = std::string(path) + " is an already patched disc. The English version is made from your original Gekitou Ninja Taisen! 4 disc; the README says how.";
         return false;
     }
     uint8_t hdr[0x8000];
@@ -239,7 +316,7 @@ static void di_open_overlays(const char* dir) {
             LOG(LOG_DVD, "mod: cannot open %s from %s; skipped", path, manifest.c_str());
             continue;
         }
-        g_overlays.push_back(DiscExtent{start, start + size, 0, std::min(available, size), f});
+        g_overlays.push_back(DiscExtent{start, start + size, 0, std::min(available, size), f, {}});
     }
     fclose(o);
     std::sort(g_overlays.begin(), g_overlays.end(),
@@ -288,8 +365,20 @@ static void di_open_patch(const char* dir) {
 
 // Where the disc's bytes come from, in priority order: a mod's file (mods.manifest), the
 // patch's target, then the disc the tree holds.
+#ifdef GAME_VOICES
+// The disc of the game's other region, for voices.cpp.
+static Disc g_second;
+bool voices_read(uint64_t offset, uint8_t* p, uint32_t len);
+bool di_open_second(const char* path) { std::string error; const bool ok = di_open_disc(path, &g_second, &error); if (!ok) fprintf(stderr, "[voices] %s\n", error.c_str()); return ok; }
+bool di_second_read(uint64_t offset, void* dst, uint32_t len) { return g_second.read(offset, dst, len); }
+bool di_first_read(uint64_t offset, void* dst, uint32_t len) { return g_disc.read(offset, dst, len); }
+#endif
+
 bool iso_read(uint64_t offset, void* dst, uint32_t len) {
     uint8_t* p = (uint8_t*)dst;
+#ifdef GAME_VOICES
+    if (voices_read(offset, p, len)) return true;
+#endif
     while (len) {
         if (const DiscExtent* overlay = find_extent(g_overlays, offset, nullptr)) {
             const uint32_t n = (uint32_t)std::min<uint64_t>(len, overlay->end - offset);

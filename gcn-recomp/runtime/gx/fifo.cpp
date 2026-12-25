@@ -97,7 +97,7 @@ static void ram_dump_frame(uint32_t frame) {
     char path[1024];
     snprintf(path, sizeof path, "%s/ram_%05u.bin", dir ? dir : ".", frame);
     if (FILE* f = fopen(path, "wb")) {
-        fwrite(g_mem, 1, RAM_SIZE, f);
+        ram_dump(f);
         fclose(f);
         // The presented frame too, which is what the frame dumps are numbered by.
         fprintf(stderr, "[ram] frame %u (presented %u) written to %s\n", frame, gx::present_count(), path);
@@ -514,19 +514,19 @@ static void cp_update_irq() {
 // write pointer came back to the base with its wrap bit set, GXEndDisplayList took that
 // for an overflow and returned a size of zero, and every call of the list drew nothing.
 // The exclusive end, for the arithmetic below; 0 while the register is unset.
-static inline uint32_t cp_end_excl() { return g_cp_end ? (g_cp_end & 0x03FFFFE0) + 32 : 0; }
+static inline uint32_t cp_end_excl() { return g_cp_end ? (g_cp_end & PHYS_LINE) + 32 : 0; }
 
 static void cp_watermarks() {
     if (!(g_cp_cr & CP_CR_LINK)) return;
-    uint32_t base = g_cp_base & 0x03FFFFE0, end = cp_end_excl();
+    uint32_t base = g_cp_base & PHYS_LINE, end = cp_end_excl();
     if (!end || end <= base) return;
-    uint32_t wptr = pi_fifo_wptr() & 0x03FFFFE0, r = g_cp_rptr & 0x03FFFFE0;
+    uint32_t wptr = pi_fifo_wptr() & PHYS_LINE, r = g_cp_rptr & PHYS_LINE;
     if (r < base || r >= end) r = base;
     if (wptr < base || wptr >= end) return;
     uint32_t d = wptr >= r ? wptr - r : (end - r) + (wptr - base);
     g_cp_rwdist = d;
-    if (g_cp_hiwm && d > (g_cp_hiwm & 0x03FFFFE0)) g_cp_sr |= 1;
-    if (d < (g_cp_lowm & 0x03FFFFE0)) g_cp_sr |= 2;
+    if (g_cp_hiwm && d > (g_cp_hiwm & PHYS_LINE)) g_cp_sr |= 1;
+    if (d < (g_cp_lowm & PHYS_LINE)) g_cp_sr |= 2;
     cp_update_irq();
 }
 
@@ -562,10 +562,10 @@ static bool g_cp_settled;
 static bool cp_drain() {
     g_cp_settled = false;
     if (!(g_cp_cr & CP_CR_READ)) return false;
-    uint32_t base = g_cp_base & 0x03FFFFE0, end = cp_end_excl();
-    uint32_t wptr = g_cp_wptr & 0x03FFFFE0;
+    uint32_t base = g_cp_base & PHYS_LINE, end = cp_end_excl();
+    uint32_t wptr = g_cp_wptr & PHYS_LINE;
     if (!end || end <= base) return false;
-    uint32_t r = g_cp_rptr & 0x03FFFFE0;
+    uint32_t r = g_cp_rptr & PHYS_LINE;
     if (r < base || r >= end) r = base;
     if (wptr < base || wptr >= end) {
         // The write pointer is in another FIFO: the GP would follow a pointer that has
@@ -575,7 +575,7 @@ static bool cp_drain() {
         return false;
     }
     bool bp_on = g_cp_cr & CP_CR_BPEN;
-    uint32_t bp = g_cp_bp & 0x03FFFFE0;
+    uint32_t bp = g_cp_bp & PHYS_LINE;
     // The GP halts whenever its read pointer sits at an enabled breakpoint; moving or
     // disabling the breakpoint lets it continue. Games use this to keep the GPU one
     // frame behind the CPU.
@@ -601,19 +601,20 @@ static bool cp_drain() {
 // kept short: the line inside RAM without dma_fit's call, the watermarks checked once,
 // and the buffer shifted only when it held more than the line.
 static bool gp_line_continues(uint32_t& wptr);
+static bool gp_line_settled(uint32_t& wptr);
 static void gp_flush32() {
     uint32_t& wptr = pi_fifo_wptr();
-    uint32_t addr = wptr & 0x03FFFFFF;
-    if (gp_line_continues(wptr)) return;
-    const uint32_t fit = (addr & 0x01FFFFFF) + 32 <= RAM_SIZE ? 32u : dma_fit("write-gather", addr, 32);
+    uint32_t addr = wptr & PHYS_MASK;
+    if (gp_line_continues(wptr) || gp_line_settled(wptr)) return;
+    const uint32_t fit = phys_room(addr) >= 32 ? 32u : dma_fit("write-gather", addr, 32);
     memcpy(phys_ptr(addr), g_gp_buf, fit);
     addr += 32;
     if (addr > pi_fifo_end()) {  // the end is the last line; see cp_end_excl
         addr = pi_fifo_base();
-        wptr = (wptr ^ 0x04000000) & 0x04000000;  // toggle wrap bit
+        wptr = (wptr ^ FIFO_WRAP) & FIFO_WRAP;  // toggle wrap bit
         wptr |= addr;
     } else {
-        wptr = (wptr & 0x04000000) | addr;
+        wptr = (wptr & FIFO_WRAP) | addr;
     }
     if (!g_cp_settled || (g_cp_cr & CP_CR_LINK)) {  // else nothing to do: see g_cp_settled
         cp_follow_pi();
@@ -629,10 +630,10 @@ static void gp_flush32() {
 // so the watermarks, the breakpoint bit and the interrupt stay as the last drain left them.
 static bool gp_line_continues(uint32_t& wptr) {
     static const bool off = getenv("GCN_FEED_DUMP") != nullptr || getenv("GCN_GP_LONG") != nullptr;
-    const uint32_t addr = wptr & 0x03FFFFFF, next = addr + 32;
+    const uint32_t addr = wptr & PHYS_MASK, next = addr + 32;
     if (!g_cp_settled || g_pending.n == 0 || g_pending.n + 32 >= g_pending_need || (addr & 31) || g_gp_len != 32 ||
         (g_cp_cr & (CP_CR_LINK | CP_CR_READ | CP_CR_BPEN)) != (CP_CR_LINK | CP_CR_READ) || g_cp_rptr != addr ||
-        next > pi_fifo_end() || next >= cp_end_excl() || addr < (g_cp_base & 0x03FFFFE0) || next > RAM_SIZE || off)
+        next > pi_fifo_end() || next >= cp_end_excl() || addr < (g_cp_base & PHYS_LINE) || phys_room(addr) < 32 || off)
         return false;
     g_pending.room(32);
     uint8_t* const to = phys_ptr(addr);
@@ -642,9 +643,28 @@ static bool gp_line_continues(uint32_t& wptr) {
     ((Line*)to)[0] = a; ((Line*)to)[1] = b;
     ((Line*)also)[0] = a; ((Line*)also)[1] = b;
     g_pending.n += 32;
-    wptr = (wptr & 0x04000000) | next;
+    wptr = (wptr & FIFO_WRAP) | next;
     g_cp_wptr = wptr;
     g_cp_rptr = next;
+    g_gp_len = 0;
+    return true;
+}
+
+// Any other line under the same conditions: it goes into the FIFO and to the parser, and the pointers move on. The distance is 0
+// before and after, so the breakpoint bit, the watermarks and the interrupt stay as they are.
+static bool gp_line_settled(uint32_t& wptr) {
+    static const bool off = getenv("GCN_GP_LONG") != nullptr;
+    const uint32_t addr = wptr & PHYS_MASK, next = addr + 32;
+    if (!g_cp_settled || (addr & 31) || g_gp_len != 32 || (g_cp_cr & (CP_CR_LINK | CP_CR_READ | CP_CR_BPEN)) != (CP_CR_LINK | CP_CR_READ) ||
+        g_cp_rptr != addr || next > pi_fifo_end() || next >= cp_end_excl() || addr < (g_cp_base & PHYS_LINE) || phys_room(addr) < 32 || off)
+        return false;
+    memcpy(phys_ptr(addr), g_gp_buf, 32);
+    wptr = (wptr & FIFO_WRAP) | next;
+    g_cp_wptr = wptr;
+    g_cp_settled = false;   // while the parser runs, as in cp_drain
+    cp_feed(phys_ptr(addr), 32);
+    g_cp_rptr = next;
+    g_cp_settled = true;
     g_gp_len = 0;
     return true;
 }
@@ -687,9 +707,9 @@ void gp_flush_partial() {
         LOG(LOG_GX, "gather buffer drained with %u bytes pending at wptr %08X: %s", g_gp_len, pi_fifo_wptr(), hex);
     }
     uint32_t& wptr = pi_fifo_wptr();
-    uint32_t addr = wptr & 0x03FFFFFF;
+    uint32_t addr = wptr & PHYS_MASK;
     memcpy(phys_ptr(addr), g_gp_buf, dma_fit("write-gather", addr, g_gp_len));
-    wptr = (wptr & 0x04000000) | ((addr + g_gp_len) & 0x03FFFFFF);
+    wptr = (wptr & FIFO_WRAP) | ((addr + g_gp_len) & PHYS_MASK);
     g_gp_len = 0;
     cp_follow_pi();
     cp_drain();
@@ -749,10 +769,10 @@ uint16_t cp_read16(uint32_t off) {
         // moves the breakpoint runs meanwhile; reported idle regardless, it moved on at
         // once and the frame behind the breakpoint, with the draw-done its frame count
         // waited for, was never run.
-        uint32_t base = g_cp_base & 0x03FFFFE0, end = cp_end_excl();
-        uint32_t r = g_cp_rptr & 0x03FFFFE0, w = g_cp_wptr & 0x03FFFFE0;
+        uint32_t base = g_cp_base & PHYS_LINE, end = cp_end_excl();
+        uint32_t r = g_cp_rptr & PHYS_LINE, w = g_cp_wptr & PHYS_LINE;
         uint32_t d = (end > base && r >= base && r < end && w >= base && w < end) ? (w >= r ? w - r : (end - r) + (w - base)) : 0;
-        bool at_bp = (g_cp_cr & CP_CR_BPEN) && r == (g_cp_bp & 0x03FFFFE0);
+        bool at_bp = (g_cp_cr & CP_CR_BPEN) && r == (g_cp_bp & PHYS_LINE);
         bool read_idle = d == 0 || r == w;
         bool cmd_idle = d == 0 || at_bp || !(g_cp_cr & CP_CR_READ);
         return (uint16_t)((g_cp_sr & 0x13) | (read_idle ? 4 : 0) | (cmd_idle ? 8 : 0));
@@ -845,7 +865,7 @@ void debug_dump_fifo() {
     fprintf(stderr, "  front end: queued %zu bytes in %zu batches, busy=%d sleeping=%d, guest waiting=%d\n", (size_t)g_fe_bytes, g_fe_queue.size(), (int)g_fe_busy, (int)g_fe_sleeping, (int)g_guest_waiting);
     // GCN_FIFO_DUMP=<path>: the GP FIFO's memory, base to end, for decoding offline.
     if (const char* path = getenv("GCN_FIFO_DUMP")) {
-        uint32_t base = g_cp_base & 0x03FFFFE0, end = cp_end_excl();
+        uint32_t base = g_cp_base & PHYS_LINE, end = cp_end_excl();
         if (FILE* f = fopen(path, "wb")) {
             fwrite(phys_ptr(base), 1, end > base ? end - base : 0, f);
             fclose(f);
@@ -853,7 +873,7 @@ void debug_dump_fifo() {
         }
     }
     {
-        uint32_t w = pi_fifo_wptr() & 0x03FFFFE0;
+        uint32_t w = pi_fifo_wptr() & PHYS_LINE;
         fprintf(stderr, "  RAM FIFO before wptr:");
         for (uint32_t a = w - 256; a < w; a++) { if ((a & 31) == 0) fprintf(stderr, "\n   %08X:", a); fprintf(stderr, " %02X", *phys_ptr(a)); }
         fprintf(stderr, "\n  gp:");

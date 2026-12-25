@@ -1,5 +1,6 @@
 // Internal runtime interfaces (C++).
 #pragma once
+extern bool g_translated;   // a game with a translation (GAME_TRANSLATED, game.h): its English text is shown, not the disc's own
 #include "recomp.h"
 #include <cstdint>
 #include <ctime>
@@ -17,7 +18,32 @@ void log_msg(LogCat cat, const char* fmt, ...) GCN_PRINTF_FMT(2, 3);
 #define LOG(cat, ...) do { if (g_log_enabled[cat]) log_msg(cat, __VA_ARGS__); } while (0)
 
 // ---- memory ----
+#ifdef GCN_WII
+// A Wii's two memories by physical address: 24 MB at 0 (MEM1) and 64 MB at 0x10000000 (MEM2).
+// RAM_SIZE is the end of the second, so a bounds check covers both; the gap is backed too
+// (untouched pages cost nothing), and reads as zero.
+constexpr uint32_t MEM1_SIZE = 0x01800000, MEM2_SIZE = 0x04000000;
+constexpr uint32_t RAM_SIZE = 0x10000000 + MEM2_SIZE;
+constexpr uint32_t PHYS_MASK = 0x1FFFFFFF;        // an address as the graphics side keeps it
+constexpr uint32_t DMA_MASK = 0x1FFFFFFF;         // as phys_ptr() folds it
+constexpr uint32_t FIFO_WRAP = 0x20000000;        // the write-gather pointer's wrap flag
+constexpr uint32_t BP_ADDR_MASK = 0xFFFFFF;       // a BP register's address field, in 32-byte units
+#else
 constexpr uint32_t RAM_SIZE = 0x01800000;
+constexpr uint32_t MEM1_SIZE = RAM_SIZE;
+constexpr uint32_t PHYS_MASK = 0x03FFFFFF;
+constexpr uint32_t DMA_MASK = 0x01FFFFFF;
+constexpr uint32_t FIFO_WRAP = 0x04000000;
+constexpr uint32_t BP_ADDR_MASK = 0x1FFFFF;
+#endif
+// The shape of the picture on the screen: a Wii is set to 16:9 (its SYSCONF, runtime/wii/ios.cpp),
+// and its games then squeeze a wide picture into the same frame.
+#ifdef GCN_WII
+constexpr int SCREEN_W = 16, SCREEN_H = 9;
+#else
+constexpr int SCREEN_W = 4, SCREEN_H = 3;
+#endif
+constexpr uint32_t PHYS_LINE = PHYS_MASK & ~0x1Fu;
 constexpr uint32_t ARAM_SIZE = 0x01000000;
 constexpr uint32_t LC_BASE = 0x20000000;   // locked cache (guest 0xE0000000)
 // The locked cache is 16KB, but what backs the window is wider. Code that keeps a buffer
@@ -46,7 +72,18 @@ inline void mem_w32(uint32_t a, uint32_t v) { v = GCN_BSWAP32(v); memcpy(HOST_W(
 inline void mem_w16(uint32_t a, uint16_t v) { v = GCN_BSWAP16(v); memcpy(HOST_W(a), &v, 2); }
 inline void mem_w8(uint32_t a, uint8_t v) { *HOST_W(a) = v; }
 // Physical address (as used by DMA engines) -> host pointer into main RAM.
-inline uint8_t* phys_ptr(uint32_t pa) { return g_mem + (pa & 0x01FFFFFF); }
+#if defined(GCN_SMALL_MEM) && defined(GCN_WII)
+inline uint8_t* phys_ptr(uint32_t pa) { return HOST_RAM(pa); }
+// How much memory there is from a physical address on: the two are apart in the array.
+inline uint32_t phys_room(uint32_t pa) {
+    pa &= DMA_MASK;
+    return pa < MEM1_SIZE ? MEM1_SIZE - pa : pa >= 0x10000000 && pa < RAM_SIZE ? RAM_SIZE - pa : 0;
+}
+#else
+inline uint8_t* phys_ptr(uint32_t pa) { return g_mem + (pa & DMA_MASK); }
+inline uint32_t phys_room(uint32_t pa) { pa &= DMA_MASK; return pa < RAM_SIZE ? RAM_SIZE - pa : 0; }
+#endif
+void ram_dump(FILE* f);   // all of it, for the debugging switches that write it to a file
 
 // How much of a DMA at physical address `pa` fits inside main memory.
 //
@@ -63,7 +100,11 @@ inline uint8_t* phys_ptr(uint32_t pa) { return g_mem + (pa & 0x01FFFFFF); }
 uint32_t dma_fit(const char* engine, uint32_t pa, uint32_t len);
 
 // ---- timing ----
+#ifdef GCN_WII
+constexpr uint64_t TB_FREQ = 60750000;  // timebase / decrementer ticks per second
+#else
 constexpr uint64_t TB_FREQ = 40500000;  // timebase / decrementer ticks per second
+#endif
 uint64_t now_ticks();                   // guest time, TB units (virtual clock by default)
 void timing_init();
 // The clock. By default guest time is virtual: it advances with the guest's own execution
@@ -138,7 +179,7 @@ void events_run_due();
 enum : uint32_t {
     INT_PI = 0x1, INT_RSW = 0x2, INT_DI = 0x4, INT_SI = 0x8, INT_EXI = 0x10, INT_AI = 0x20,
     INT_DSP = 0x40, INT_MEM = 0x80, INT_VI = 0x100, INT_PE_TOKEN = 0x200, INT_PE_FINISH = 0x400,
-    INT_CP = 0x800, INT_DEBUG = 0x1000, INT_HSP = 0x2000,
+    INT_CP = 0x800, INT_DEBUG = 0x1000, INT_HSP = 0x2000, INT_IPC = 0x4000,
 };
 void pi_set_interrupt(uint32_t cause, bool set);
 void pi_update();

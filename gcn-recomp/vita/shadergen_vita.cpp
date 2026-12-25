@@ -267,6 +267,10 @@ std::string gen_vita_fs(const VitaKey& k) {
         g.wide_c[cd] = !ccl;
         g.wide_a[ad] = !acl;
     }
+    // The pixel is what the last stage wrote, whichever register that is.
+    const uint32_t last_c = (k.cenv[k.nstages - 1] >> 22) & 3, last_a = (k.aenv[k.nstages - 1] >> 22) & 3;
+    if (last_c) W(" prev.rgb = %s.rgb;\n", kReg[last_c]), g.wide_c[0] = g.wide_c[last_c];
+    if (last_a) W(" prev.a = %s.a;\n", kReg[last_a]), g.wide_a[0] = g.wide_a[last_a];
     if (g.wide_c[0]) s += " prev.rgb = wrap3(prev.rgb);\n";
     if (g.wide_a[0]) s += " prev.a = wrap1(prev.a);\n";
     if (k.alpha != 0x3F) {

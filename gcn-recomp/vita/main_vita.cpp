@@ -1,12 +1,13 @@
 // The PS Vita frontend: screen, controls, sound and a log.
 //
-// Everything it reads and writes is under ux0:data/clashofninja2/:
-//   iso/       the player's own disc image: one .iso, .gcm or .ciso, under any name
+// Everything it reads and writes is under ux0:data/<the game's folder>/ (GAME_DATA, game.h):
+//   iso/       the player's own disc image: a plain image or a .ciso, under any name
 //   disc/      or, instead, the tree tools/extract_disc.py makes from one
 //   saves/     the memory card
 //   log.txt    this run's messages and, every five seconds, how fast it ran
 #include "platform.h"
 #include "render_vita.h"
+#include "settings.h"
 #include "runtime.h"
 #include "hw/pad.h"
 #include <cstdio>
@@ -20,6 +21,9 @@
 #include <psp2/appmgr.h>
 #include <psp2/audioout.h>
 #include <psp2/ctrl.h>
+#include <psp2/io/dirent.h>
+#include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
 #include <psp2/message_dialog.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/cpu.h>
@@ -28,7 +32,12 @@
 void plat_log_start();
 void plat_log_finish();
 
-#define DATA "ux0:data/clashofninja2"
+#include "game.h"
+#include "input_script.h"
+#define DATA GAME_DATA
+#ifndef GAME_SAVES
+#define GAME_SAVES "/saves"
+#endif
 
 static std::atomic<uint32_t> g_front_stage{0};
 static std::atomic<uint32_t> g_front_loops{0};
@@ -43,6 +52,7 @@ unsigned int sceUserMainThreadStackSize = 1024 * 1024;
 }
 
 uint32_t boot_load(const char* iso_path);
+extern uint32_t g_code_crc;
 void debug_sample_threads();
 void audio_render(int16_t* out, int frames);
 void audio_ring_stats(int* underruns, int* min_fill_ms);
@@ -63,6 +73,8 @@ static int audio_thread(SceSize, void*) {
     }
 }
 
+static bool g_circle_ok = false;      // which button is the GameCube's A
+static bool g_show_speed = true;
 static void read_pad() {
     SceCtrlData d;
     if (sceCtrlPeekBufferPositive(0, &d, 1) < 1) return;
@@ -74,6 +86,12 @@ static void read_pad() {
         {SCE_CTRL_LEFT, PAD_LEFT}, {SCE_CTRL_RIGHT, PAD_RIGHT}, {SCE_CTRL_UP, PAD_UP},    {SCE_CTRL_DOWN, PAD_DOWN}};
     for (const auto& m : map)
         if (d.buttons & m.vita) p.buttons |= m.gc;
+    if (g_circle_ok) {   // circle A, cross B, square X
+        p.buttons &= ~(PAD_A | PAD_B | PAD_X);
+        if (d.buttons & SCE_CTRL_CIRCLE) p.buttons |= PAD_A;
+        if (d.buttons & SCE_CTRL_CROSS) p.buttons |= PAD_B;
+        if (d.buttons & SCE_CTRL_SQUARE) p.buttons |= PAD_X;
+    }
     if (d.buttons & SCE_CTRL_LTRIGGER) p.trig_l = 255;
     if (d.buttons & SCE_CTRL_RTRIGGER) p.trig_r = 255;
     // A GameCube stick reaches about 100 either way of its centre, with Y up.
@@ -91,6 +109,8 @@ static void read_pad() {
     // The D-pad moves the stick too, on an axis the stick is not using.
     if (p.stick_x == 0x80) p.stick_x = d.buttons & SCE_CTRL_LEFT ? 0x80 - 100 : d.buttons & SCE_CTRL_RIGHT ? 0x80 + 100 : 0x80;
     if (p.stick_y == 0x80) p.stick_y = d.buttons & SCE_CTRL_DOWN ? 0x80 - 100 : d.buttons & SCE_CTRL_UP ? 0x80 + 100 : 0x80;
+    input_script_apply(p);
+    settings::input(p);
     pad_set_state(0, p);
 }
 
@@ -241,35 +261,220 @@ static void report(uint32_t presented) {
     for (;;) sceKernelDelayThread(1000000);
 }
 
-// The player's disc: an image in iso/, or failing that an extracted tree in disc/.
-static std::string find_disc() {
-    std::string path;
-    for (const char* suffix : {".iso", ".gcm", ".ciso"})
-        if (path.empty()) path = plat_find_file(DATA "/iso", suffix);
-    if (path.empty()) {
-        if (plat_readable(DATA "/disc/disc.manifest")) return DATA "/disc";
-        for (const char* suffix : {".rvz", ".gcz", ".wia", ".wbfs", ".zip", ".7z", ".rar"}) {
-            const std::string other = plat_find_file(DATA "/iso", suffix);
-            if (!other.empty())
-                stop_with_message("This is a compressed disc image, which the game cannot read:\n" + other +
-                                  "\n\nConvert it to a plain .iso first.");
-        }
-        stop_with_message("No disc image found.\n\nCopy your own Naruto: Clash of Ninja 2 (USA) .iso to\n" DATA "/iso/");
-    }
-    uint8_t h[0x20] = {};
+// What a file in iso/ is, from its first bytes: "" for this game's disc, else what to tell the player. A plain image or its CISO form.
+bool di_wanted_form(PlatFile* f, const char* id);   // hw/di.cpp
+static std::string disc_problem(const std::string& path) {
+    uint8_t h[0x20] = {}, at[4] = {};
     PlatFile* f = plat_open_read(path.c_str());
     bool ok = f && plat_read_at(f, 0, h, sizeof h);
-    if (ok && !memcmp(h, "CISO", 4)) ok = plat_read_at(f, 0x8000, h, sizeof h);
+    const uint64_t start = ok && !memcmp(h, "CISO", 4) ? 0x8000 : 0;
+    if (start) ok = plat_read_at(f, start, h, sizeof h);
+    if (f) plat_read_at(f, start + 0x420, at, 4);
+    const bool form = ok && di_wanted_form(f, (const char*)h);
     plat_close(f);
-    if (!ok) stop_with_message("The disc image cannot be read; it may not have copied completely:\n" + path);
-    static const uint8_t magic[4] = {0xC2, 0x33, 0x9F, 0x3D};
-    if (memcmp(h + 0x1C, magic, 4))
-        stop_with_message("This is not a plain GameCube disc image:\n" + path);
-    if (memcmp(h, GCN_DISC_ID, 6))
-        stop_with_message("This is a different disc (" + std::string((const char*)h, 6) +
-                          ").\nThe game needs Naruto: Clash of Ninja 2, USA (" GCN_DISC_ID "):\n" + path);
-    fprintf(stderr, "[vita] disc image: %s\n", path.c_str());
-    return path;
+    if (!ok) return "The disc image cannot be read; it may not have copied completely:";
+    for (const char* magic : {"RVZ\1", "WIA\1", "WBFS", "\xB1\x0B\xC0\x01", "PK\3\4", "7z\xBC\xAF", "Rar!"})
+        if (!memcmp(h, magic, 4)) return "This is a compressed disc image. Convert it to a plain .iso first:";
+    const uint8_t gc[4] = {0xC2, 0x33, 0x9F, 0x3D}, wii[4] = {0x5D, 0x1C, 0x9E, 0xA3};
+#ifdef GCN_WII
+    if (memcmp(h + 0x18, wii, 4)) return !memcmp(h + 0x1C, gc, 4) ? "This is a GameCube disc, not a Wii disc:" : "This is not a Wii disc image:";
+#else
+    if (memcmp(h + 0x1C, gc, 4)) return !memcmp(h + 0x18, wii, 4) ? "This is a Wii disc, not a GameCube disc:" : "This is not a GameCube disc image:";
+#endif
+    if (!form) return "This game is played from the original Gekitou Ninja Taisen! 4 disc, not from a patched one:";
+    if (memcmp(h, GCN_DISC_ID, 6)) return "This is another game or region (" + std::string((const char*)h, 6) + ", needed: " GCN_DISC_ID "):";
+#ifdef GCN_WII
+    // The port reads the disc's game partition decrypted, as wii_disc.py writes it (the program's
+    // place on the disc is then at 0x420); a dump of the whole disc has nothing there.
+    if (!(at[0] | at[1] | at[2] | at[3]))
+        return "This is the disc as it was dumped. The game needs the game.iso that was made from it on your PC, together with the .vpk:";
+#endif
+    return "";
+}
+
+// The player's disc: any file in iso/, under any name, that holds this game, or failing that an extracted tree in disc/.
+static std::string find_image(const char* wanted);
+static std::string find_disc() {
+    std::string found, wrong;
+    SceIoDirent e;
+    memset(&e, 0, sizeof e);
+    const SceUID d = sceIoDopen(DATA "/iso");
+    while (d >= 0 && found.empty() && sceIoDread(d, &e) > 0) {
+        if (e.d_name[0] == '.' || SCE_S_ISDIR(e.d_stat.st_mode)) continue;
+        const std::string path = std::string(DATA "/iso/") + e.d_name, problem = disc_problem(path);
+        if (problem.empty()) found = path;
+        else { wrong = problem + "\n" + path; fprintf(stderr, "[vita] %s\n", wrong.c_str()); }
+    }
+    if (d >= 0) sceIoDclose(d);
+    if (found.empty() && plat_readable(DATA "/disc/disc.manifest")) return DATA "/disc";
+#if defined GAME_TEXT_DISC && !defined GAME_VOICES
+    if (found.empty()) found = find_image(GCN_DISC_ID);   // it may lie in the other text's folder
+#endif
+    if (found.empty() && !wrong.empty()) stop_with_message(wrong);
+    if (found.empty()) stop_with_message("No disc image found.\n\nCopy your own disc image of " GAME_NAME " to\n" DATA "/iso/\n\nIts file name does not matter.");
+    fprintf(stderr, "[vita] disc image: %s\n", found.c_str());
+    return found;
+}
+
+static char read_letter(const char* path) { char c = 0; if (FILE* f = fopen(path, "r")) { c = (char)fgetc(f); fclose(f); } return c; }
+static void write_letter(const char* path, char c) { if (FILE* f = fopen(path, "w")) { fputc(c, f); fclose(f); } }
+
+// The disc with the text in the other language: GAME_VOICES, the same game's other region, or GAME_TEXT_DISC, a disc that only
+// has other text, with the letter of its language, E or J, and that game's own folder.
+#ifdef GAME_VOICES
+#define GAME_TEXT_DISC GAME_VOICES
+#define GAME_TEXT_LETTER GAME_VOICES[3]
+#define GAME_TEXT_DATA DATA
+#endif
+#ifdef GAME_TEXT_DISC
+// The plain disc image in a folder with this ID, under any name; "" without one.
+static std::string find_image_in(const std::string& folder, const char* wanted) {
+    std::string found;
+    SceIoDirent e;
+    memset(&e, 0, sizeof e);
+    const SceUID d = sceIoDopen(folder.c_str());
+    while (d >= 0 && found.empty() && sceIoDread(d, &e) > 0) {
+        if (e.d_name[0] == '.' || SCE_S_ISDIR(e.d_stat.st_mode)) continue;
+        const std::string path = folder + "/" + e.d_name;
+        char id[6] = {};
+        PlatFile* f = plat_open_read(path.c_str());
+        if (f && plat_read_at(f, 0, id, 6) && !memcmp(id, wanted, 6) && di_wanted_form(f, wanted)) found = path;
+        if (f) plat_close(f);
+    }
+    if (d >= 0) sceIoDclose(d);
+    return found;
+}
+
+static std::string find_image(const char* wanted) {
+    const std::string own = find_image_in(DATA "/iso", wanted);
+    return own.empty() ? find_image_in(GAME_TEXT_DATA "/iso", wanted) : own;
+}
+
+#ifndef GAME_TEXT_FIRST
+#define GAME_TEXT_FIRST false   // true: with both discs there and nothing chosen yet, the other text
+#endif
+// Each language's text is a program of its own. An app of its own holds both: eboot.bin and other.self (in a collection its menu
+// picks between them and there is no other.self). Goes over to the other one when the player chose its text, or brought only its disc.
+static void right_program() {
+#ifdef GAME_MAIN_PROGRAM
+    auto text_is_other = [] { const char c = read_letter(DATA "/text.txt"); return c == 'E' || c == 'J' ? c == GAME_TEXT_LETTER : GAME_TEXT_FIRST; };
+    const bool own = !find_image(GCN_DISC_ID).empty(), other = !find_image(GAME_TEXT_DISC).empty();
+    if (!other || (own && !text_is_other())) return;
+    if (!plat_readable("app0:other.self")) return;
+    fprintf(stderr, "[vita] going over to the program of " GAME_TEXT_DISC "\n");
+    fflush(stderr);
+    const int r = sceAppMgrLoadExec("app0:other.self", nullptr, nullptr);
+    fprintf(stderr, "[vita] the other program did not start: %08X\n", r);
+#endif
+}
+#endif
+
+#ifdef GAME_VOICES
+// The disc of the game's other region, if the player brought it too: its voices can be chosen (voices.txt: the letter of its region).
+static void find_voices() {
+    const std::string path = find_image(GAME_VOICES);
+    if (!path.empty()) setenv("GCN_DISC2", path.c_str(), 0);
+    if (FILE* f = fopen(DATA "/voices.txt", "r")) {
+        if (fgetc(f) == GAME_VOICES[3]) setenv("GCN_VOICES", "1", 0);
+        fclose(f);
+    }
+}
+#endif
+
+// ---- the settings page ----
+#ifdef GAME_TEXT_DISC
+constexpr int OWN_TEXT = GAME_TEXT_LETTER == 'J' ? 0 : 1;   // of English, Japanese
+static void choose_text(int v) {
+    write_letter(DATA "/text.txt", v ? 'J' : 'E');
+    if (strcmp(DATA, GAME_TEXT_DATA)) { plat_make_dirs(GAME_TEXT_DATA); write_letter(GAME_TEXT_DATA "/text.txt", v ? 'J' : 'E'); }
+}
+#endif
+extern std::atomic<int> g_audio_volume;
+#ifdef GAME_VOICES
+bool voices_there();
+void voices_choose(bool other);
+#endif
+
+// Starts the app again: again.txt in the game's folder tells the collection's menu, if this is one, to go straight to this
+// game, in the language that text.txt names. An app of its own simply starts.
+static void start_again() {
+    const char* folder = DATA;
+#ifdef GAME_TEXT_DISC
+    if (settings::value("text", OWN_TEXT) != OWN_TEXT) folder = GAME_TEXT_DATA;
+#endif
+    write_letter((std::string(folder) + "/again.txt").c_str(), '1');
+    fflush(stderr);
+    plat_log_finish();
+    const int r = sceAppMgrLoadExec("app0:eboot.bin", nullptr, nullptr);
+    fprintf(stderr, "[settings] could not start again: %08X\n", r);
+}
+
+extern int g_less_shadow, g_less_outline;
+static void settings_rows() {
+    using settings::add;
+    static auto vita_buttons = [] {
+        settings::buttons(settings::Pad::PLAYSTATION, g_circle_ok ? std::vector<std::string>{"Circle", "Cross", "Square", "Triangle", "Select", "L", "R", "Start"}
+                                                                  : std::vector<std::string>{"Cross", "Square", "Circle", "Triangle", "Select", "L", "R", "Start"});
+    };
+    vita_buttons();
+    settings::on_restart(start_again);
+#ifdef GAME_TEXT_DISC
+    // The letter of a disc's region is the fourth of its ID: E English, J Japanese.
+    static const std::vector<std::string> languages = {"English", "Japanese"};
+#ifdef GAME_ADD_OTHER
+#define ADD_THE_OTHER GAME_ADD_OTHER
+#else
+#define ADD_THE_OTHER "To choose " GAME_OTHER_ADDS " as well, copy your disc image of " GAME_OTHER_NAME " to " GAME_TEXT_DATA "/iso/"
+#endif
+    if (!find_image(GAME_TEXT_DISC).empty())
+        add({"text", "Language", "Text", "The language of the menus, the story and everything written.", languages, OWN_TEXT, choose_text, true, true});
+    else   // with one disc: what the other one would add, and where it goes
+        add({"text1", "Language", "Text", ADD_THE_OTHER, {languages[OWN_TEXT]}, 0, [](int) {}});
+#endif
+#ifdef GAME_VOICES
+    if (voices_there())
+        add({"voices", "Language", "Voices", "The voices of the fighters, the announcer and the story.", languages, getenv("GCN_VOICES") ? 1 - OWN_TEXT : OWN_TEXT,
+             [](int v) { voices_choose(v != OWN_TEXT); }, false, true});
+    else
+        add({"voices1", "Language", "Voices", ADD_THE_OTHER, {languages[OWN_TEXT]}, 0, [](int) {}});
+#endif
+#ifdef GAME_TRANSLATED   // the disc has Japanese text only; English is put in as it is drawn
+    add({"translation", "Language", "Text", GAME_TRANSLATED, {"English", "Japanese"}, 0, [](int v) { g_translated = v == 0; }});
+#endif
+#ifdef GAME_LANGUAGES   // the disc's own languages: {"English", '1'}, ... as the console's menu numbers them
+    static const struct { const char* name; char number; } table[] = {GAME_LANGUAGES};
+    std::vector<std::string> names;
+    int now = 0;
+    const char kept = read_letter(DATA "/language.txt");
+    for (const auto& l : table) { if (l.number == kept) now = (int)names.size(); names.push_back(l.name); }
+    if (const char first[2] = {table[now].number, 0}; true) setenv("GCN_LANGUAGE", first, 0);   // never what the console's memory still says
+    add({"language", "Language", "Text", "The language of the menus, the story and everything written.", names, now,
+         [](int v) { write_letter(DATA "/language.txt", table[v].number); }, true, true});
+#endif
+    static const std::vector<std::string> no_yes = {"Off", "On"};
+    static auto picture = [] { gx::render_vita_set_picture(settings::value("shape") == 1, settings::value("filter") == 1); };
+#ifdef GCN_WII
+    const int fill = 1;
+#else
+    const int fill = 0;
+#endif
+    add({"shape", "Picture", "Picture shape", "4:3 is the shape of an old television. Full screen uses the whole screen of the PS Vita.", {"4:3", "Full screen"}, fill, [](int) { picture(); }});
+#ifdef GAME_SHADOW   // what the fights can do without (runtime/quality.cpp)
+    add({"graphics", "Picture", "Graphics", "Best has everything. Medium leaves out the fighters' shadows, Low their black outlines as well: the fights run faster.", {"Low", "Medium", "Best"}, 2, [](int v) {
+             if (!getenv("GCN_LESS_SHADOW")) g_less_shadow = v == 2 ? 1 : 2;
+             if (!getenv("GCN_LESS_OUTLINE")) g_less_outline = v == 0 ? 2 : 1;
+         }});
+#endif
+    add({"filter", "Picture", "Picture edges", "Smooth softens the edges of the picture's dots, Sharp shows them as they are.", {"Smooth", "Sharp"}, 0, [](int) { picture(); }});
+    add({"speed", "Picture", "Speed display", "Shows how many pictures a second the game reaches.", no_yes, 1, [](int v) { g_show_speed = v != 0; }});
+    std::vector<std::string> percent;
+    for (int v = 0; v <= 100; v += 10) percent.push_back(std::to_string(v) + "%");
+    add({"volume", "Sound and controls", "Volume", "Everything the game plays. Music and effects have their own settings in the game's Options.", percent, 10, [](int v) { g_audio_volume = v * 10; }});
+    add({"buttons", "Sound and controls", "Confirm button", "The button that confirms and attacks. The other one goes back.", {"Cross", "Circle"}, 0, [](int v) {
+             g_circle_ok = v != 0;
+             vita_buttons();
+         }, false, false, true});
+    picture();
 }
 
 int main() {
@@ -278,7 +483,7 @@ int main() {
     scePowerSetGpuClockFrequency(222);
     scePowerSetGpuXbarClockFrequency(166);
     plat_make_dirs(DATA "/iso");
-    plat_make_dirs(DATA "/saves");
+    plat_make_dirs(DATA GAME_SAVES);
     plat_make_dirs(DATA "/shaders");
     freopen(DATA "/log.txt", "w", stderr);
     setvbuf(stderr, nullptr, _IOLBF, 1024);
@@ -297,9 +502,15 @@ int main() {
     setenv("GCN_GX_OVERLAP", "1", 1);
     setenv("GCN_CLOCKLOG", "1", 1);
     setenv("GCN_STALLS", "1", 1);   // what the guest thread waits on, every 60 frames
+    // One digit, the console's own numbers (Wii: 1 English, 2 German, 3 French, 4 Spanish, 5 Italian). The collection's launcher writes it.
+    if (FILE* f = fopen(DATA "/language.txt", "r")) {
+        const char value[2] = {(char)fgetc(f), 0};
+        if (value[0] >= '0' && value[0] <= '9') setenv("GCN_LANGUAGE", value, 1);
+        fclose(f);
+    }
     // Diagnostics without another build: NAME=value lines, read last so that they win.
     if (FILE* f = fopen(DATA "/env.txt", "r")) {
-        char line[256];
+        static char line[16384];   // GCN_INPUT, a scripted run, is long
         while (fgets(line, sizeof line, f)) {
             line[strcspn(line, "\r\n")] = 0;
             char* eq = strchr(line, '=');
@@ -310,9 +521,15 @@ int main() {
         }
         fclose(f);
     }
+    remove(DATA "/again.txt");
+#ifdef GAME_TEXT_DISC
+    right_program();
+#endif
     plat_log_start();
+    input_script_init();   // GCN_INPUT: see input_script.h
+    plat_make_dirs(DATA "/shots");
 
-    g_save_dir = DATA "/saves";
+    g_save_dir = DATA GAME_SAVES;
     mem_init();
     timing_init();
     fprintf(stderr, "[vita] memory ready\n");
@@ -332,7 +549,20 @@ int main() {
     uint64_t status_start = host_ns();
     gx::render_vita_show_status("LOADING GAME DISC", 18, 0, 0, 0);
 
+#ifdef GAME_VOICES
+    find_voices();
+#endif
     const uint32_t entry = boot_load(find_disc().c_str());
+    // With the saves, one file for both programs of a game that has two. It used to lie one folder up.
+    plat_make_dirs(DATA "/saves");
+    if (SceIoStat st; sceIoGetstat(DATA "/saves/settings.txt", &st) < 0) sceIoRename(DATA "/settings.txt", DATA "/saves/settings.txt");
+    settings::load(DATA "/saves/settings.txt");
+    settings_rows();
+#ifdef GAME_CODE_CRC
+    fprintf(stderr, "[vita] program checksum %08X, built from %08X\n", (unsigned)g_code_crc, (unsigned)GAME_CODE_CRC);
+    if (g_code_crc != GAME_CODE_CRC)
+        stop_with_message("This disc holds another version of the game than this app was made from, or it did not copy completely.\n\nPlease copy your disc image again.");
+#endif
     gx::render_vita_show_status("STARTING GAME THREADS", 30, 0, 0, 0);
     threads_start_boot(entry);
     const SceUID render_thread_id = sceKernelGetThreadId();
@@ -400,7 +630,12 @@ int main() {
             if (trace_batch) { fprintf(stderr, "[vita-trace] execute end batch=%u presented=%u\n", batches, batch_presented ? 1u : 0u); fflush(stderr); }
             if (batch_presented) {
                 g_front_stage.store(5, std::memory_order_relaxed);
-                gx::render_vita_show_hud(presented + 1, batches);
+                if (g_show_speed) gx::render_vita_show_hud(presented + 1, batches);
+                if (settings::is_open()) {
+                    bool changed;
+                    const uint32_t* page = settings::image(&changed);
+                    gx::render_vita_overlay(page, changed);
+                }
                 const bool trace_swap = trace_batch || presented < 3;
                 if (trace_swap) { fprintf(stderr, "[vita-trace] swap begin frame=%u\n", presented + 1); fflush(stderr); }
                 const uint64_t swap_from = sceKernelGetProcessTimeWide();

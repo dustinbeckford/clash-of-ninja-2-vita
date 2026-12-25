@@ -1,5 +1,6 @@
 // Host OS services on the PS Vita: the implementation of runtime/platform.h that
 // runtime/platform.cpp provides for POSIX and Windows. Built instead of that file.
+#include "game.h"
 #include "platform.h"
 #include "compat.h"
 #include <csetjmp>
@@ -38,7 +39,7 @@ void plat_install_crash_handlers(void (*)(), void (*)(const void*, int)) {}
 void plat_watchdog(int, int) {}
 void plat_record_fatal(const char* msg) {
     plat_log_finish();
-    SceUID f = sceIoOpen("ux0:data/clashofninja2/fatal.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+    SceUID f = sceIoOpen(GAME_DATA "/fatal.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
     if (f < 0) return;
     sceIoWrite(f, msg, strlen(msg));
     sceIoClose(f);

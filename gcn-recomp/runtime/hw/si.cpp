@@ -1,4 +1,6 @@
 // Serial Interface: GameCube controllers.
+#include "../input_script.h"
+#include <cstdlib>
 #include "../runtime.h"
 #include "../input_log.h"
 #include "pad.h"
@@ -19,6 +21,9 @@ static PadState pad_get(int chan) {
         std::lock_guard<std::mutex> lk(g_pad_mutex);
         p = g_pads[chan];
     }
+    // GCN_INPUT_SYNC=1: the script's presses at the moment the game asks, not when the host's thread gets to it.
+    static const bool sync = getenv("GCN_INPUT_SYNC") != nullptr;
+    if (sync && chan == 0) { p = PadState{}; p.connected = true; input_script_apply(p); }
     input_pad_poll(chan, p);
     return p;
 }

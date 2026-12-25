@@ -83,6 +83,20 @@ void debug_watch_load(uint32_t pc, uint32_t ea);
 #define WATCH_STORE(pc, ea) ((void)0)
 #define WATCH_LOAD(pc, ea) ((void)0)
 #define EXIT() wr_pop(c)
+#elif defined(GCN_COVER)
+/* Diagnostics: which functions ran, written out once a second as cover_<second>.txt (hw/vi.cpp). */
+extern uint8_t g_cover[0x400000];
+#define ENTER(addr) (g_cover[((addr) & 0xFFFFFF) >> 2] = 1)
+#define WATCH_STORE(pc, ea) ((void)0)
+#define WATCH_LOAD(pc, ea) ((void)0)
+#define EXIT() ((void)0)
+#elif defined(GCN_CALLS)
+/* Diagnostics: how often each function ran between two frames, GCN_CALLS_AT=<from>-<to>, into calls.txt (hw/vi.cpp). */
+extern uint32_t g_calls[0x400000];
+#define ENTER(addr) (g_calls[((addr) & 0xFFFFFF) >> 2]++)
+#define WATCH_STORE(pc, ea) ((void)0)
+#define WATCH_LOAD(pc, ea) ((void)0)
+#define EXIT() ((void)0)
 #else
 #define ENTER(addr) ((void)0)
 #define WATCH_STORE(pc, ea) ((void)0)
@@ -122,17 +136,29 @@ uint32_t vm_translate(uint32_t ea, int write);
    make one test, for everything from the hardware registers up; mmio_* sorts the locked
    cache (0xE0000000) out from the registers. There is no page-table window: a game that
    maps memory through one cannot use this. */
-#define GCN_LC_OFF 0x02000000u
 extern uint8_t g_guest_ram[];
+#ifdef GCN_WII
+/* A Wii has a second memory of 64 MB at 0x10000000. It lies in front of the first in the
+   array, and GCN_MEM points between them: the address's bit 28, spread over the top of the
+   offset, is then the 64 MB to go back (two instructions on ARM, a field extract and a
+   field insert). The locked cache follows the first memory's 24 MB. */
+#define GCN_MEM2_BYTES 0x04000000u
+#define GCN_LC_OFF 0x01800000
+#define GCN_MEM (g_guest_ram + GCN_MEM2_BYTES)
+#define GCN_RAM_OFF(a) ((int32_t)(((uint32_t)(a) & 0x03FFFFFFu) | ((uint32_t)((int32_t)((uint32_t)(a) << 3) >> 31) << 26)))
+#else
+#define GCN_LC_OFF 0x02000000
 #define GCN_MEM g_guest_ram
-static inline uint32_t guest_off(uint32_t a) {
-    if (GCN_UNLIKELY(a >= 0xE0000000u)) return GCN_LC_OFF + (a & 0x3FFFFu);
-    return a & 0x01FFFFFFu;
+#define GCN_RAM_OFF(a) ((uint32_t)(a) & 0x01FFFFFFu)
+#endif
+static inline int32_t guest_off(uint32_t a) {
+    if (GCN_UNLIKELY(a >= 0xE0000000u)) return GCN_LC_OFF + (int32_t)(a & 0x3FFFFu);
+    return (int32_t)GCN_RAM_OFF(a);
 }
-static inline uint32_t guest_off_w(uint32_t a) { return guest_off(a); }
+static inline int32_t guest_off_w(uint32_t a) { return guest_off(a); }
 #define HOST(a) (GCN_MEM + guest_off((uint32_t)(a)))
 #define HOST_W(a) HOST(a)
-#define HOST_RAM(a) (GCN_MEM + ((uint32_t)(a) & 0x01FFFFFFu))
+#define HOST_RAM(a) (GCN_MEM + GCN_RAM_OFF(a))
 #define HOST_RAM_W(a) HOST_RAM(a)
 #define IS_MMIO(a) ((uint32_t)(a) >= 0xC8000000u)
 #else
@@ -266,7 +292,7 @@ static inline void STF32(uint32_t a, double d) {
    which are always memory. */
 #ifdef GCN_GENERATED
 #ifdef GCN_SMALL_MEM
-#define GCN_BASED(b, o) (GCN_MEM + ((b) & 0x01FFFFFFu) + (o))
+#define GCN_BASED(b, o) (GCN_MEM + GCN_RAM_OFF(b) + (o))
 #else
 #define GCN_BASED(b, o) HOST((b) + (uint32_t)(o))
 #endif

@@ -2,6 +2,18 @@
    frame, on the host's vector unit. Included by the generated code (optimize_gen.py). The
    console rounds each multiply-add once and this twice, so a last bit may differ. */
 #pragma once
+/* The compiler's helpers that store and load registers n to 31 below r11, one register each and then on into the next: here
+   all in one go (optimize_gen.py, "helpers"). r11 is the stack's, so never a hardware register. */
+GCN_AI void gcn_save_gprs(CPU* c, int n) {
+    uint8_t* const p = HOST_W(c->r[11]) - 4 * (32 - n);
+#pragma GCC unroll 18
+    for (int i = 0; i < 32 - n; i++) { const uint32_t v = GCN_BSWAP32(c->r[n + i]); memcpy(p + 4 * i, &v, 4); }
+}
+GCN_AI void gcn_load_gprs(CPU* c, int n) {
+    const uint8_t* const p = HOST(c->r[11]) - 4 * (32 - n);
+#pragma GCC unroll 18
+    for (int i = 0; i < 32 - n; i++) { uint32_t v; memcpy(&v, p + 4 * i, 4); c->r[n + i] = GCN_BSWAP32(v); }
+}
 #if defined(__ARM_NEON) && !defined(GCN_NO_NATIVE_MTX)
 #include <arm_neon.h>
 #define GCN_NATIVE_MTX 1

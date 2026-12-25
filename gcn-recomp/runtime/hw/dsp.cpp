@@ -287,7 +287,7 @@ void dsp_write16(uint32_t off, uint16_t v) {
     case 0x26: g_ar_aram = (g_ar_aram & 0xFFFF0000u) | (v & ~0x1Fu); return;
     case 0x28: g_ar_cnt = (g_ar_cnt & 0xFFFF) | ((uint32_t)v << 16); return;
     case 0x2A: g_ar_cnt = (g_ar_cnt & 0xFFFF0000u) | (v & ~0x1Fu); aram_dma(); return;
-    case 0x30: g_aid_addr = (g_aid_addr & 0xFFFF) | ((uint32_t)(v & 0x03FF) << 16); return;
+    case 0x30: g_aid_addr = (g_aid_addr & 0xFFFF) | ((uint32_t)(v & (PHYS_MASK >> 16)) << 16); return;
     case 0x32: g_aid_addr = (g_aid_addr & 0xFFFF0000u) | (v & ~0x1Fu); g_aid_queued = true; return;
     case 0x36: {
         bool was = g_aid_ctrl & 0x8000;

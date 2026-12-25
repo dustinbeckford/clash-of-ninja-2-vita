@@ -1,9 +1,19 @@
 // GameCube memory card (EXI device) backed by a raw image file.
+#if __has_include("game.h")
+#include "game.h"
+#endif
 #include "../runtime.h"
 #include "../platform.h"
 #include "memcard.h"
 #include <cstdio>
 #include <ctime>
+
+// The console's text encoding, which a card carries and has to share: 0 Western, 1 Shift JIS.
+#ifdef GAME_JAPANESE
+static constexpr uint16_t kEncoding = 1;
+#else
+static constexpr uint16_t kEncoding = 0;
+#endif
 
 enum : uint8_t {
     CMD_ID = 0x00, CMD_READ_ARRAY = 0x52, CMD_SET_INT = 0x81, CMD_READ_STATUS = 0x83, CMD_READ_ID = 0x85,
@@ -11,6 +21,20 @@ enum : uint8_t {
     CMD_PAGE_PROGRAM = 0xF2, CMD_CHIP_ERASE = 0xF4,
 };
 enum : uint8_t { ST_BUSY = 0x80, ST_UNLOCKED = 0x40, ST_SLEEP = 0x20, ST_ERASE_ERR = 0x10, ST_PROG_ERR = 0x08, ST_READY = 0x01 };
+
+static void put16(uint8_t* p, uint16_t v) { p[0] = v >> 8; p[1] = (uint8_t)v; }
+
+// CARD library checksum: 16-bit sums of big-endian words (0xFFFF folds to 0).
+static void card_checksum(const uint8_t* p, size_t len, uint16_t& cs, uint16_t& csi) {
+    cs = csi = 0;
+    for (size_t i = 0; i + 1 < len; i += 2) {
+        uint16_t w = (uint16_t)((p[i] << 8) | p[i + 1]);
+        cs += w;
+        csi += (uint16_t)~w;
+    }
+    if (cs == 0xFFFF) cs = 0;
+    if (csi == 0xFFFF) csi = 0;
+}
 
 MemCard::MemCard(const std::string& path, uint32_t size_mbit) : path_(path), size_mbit_(size_mbit) {
     data_.assign((size_t)size_mbit * 1024 * 1024 / 8, 0xFF);
@@ -35,20 +59,21 @@ MemCard::MemCard(const std::string& path, uint32_t size_mbit) : path_(path), siz
         dirty_ = true;
         flush();
     }
-}
-
-static void put16(uint8_t* p, uint16_t v) { p[0] = v >> 8; p[1] = (uint8_t)v; }
-
-// CARD library checksum: 16-bit sums of big-endian words (0xFFFF folds to 0).
-static void card_checksum(const uint8_t* p, size_t len, uint16_t& cs, uint16_t& csi) {
-    cs = csi = 0;
-    for (size_t i = 0; i + 1 < len; i += 2) {
-        uint16_t w = (uint16_t)((p[i] << 8) | p[i + 1]);
-        cs += w;
-        csi += (uint16_t)~w;
+    // The saves of both of a game's regions may be on one card, and each region takes a card with the other's encoding for a
+    // damaged one: only this mark in the header differs, so it is set for the console that reads the card now.
+    uint8_t* h = &data_[0];
+    if (const uint16_t other = kEncoding ^ 1; h[0x24] == 0 && h[0x25] == other) {
+        uint16_t cs, csi;
+        card_checksum(h, 0x1FC, cs, csi);
+        if (cs == (h[0x1FC] << 8 | h[0x1FD]) && csi == (h[0x1FE] << 8 | h[0x1FF])) {
+            put16(h + 0x24, kEncoding);
+            card_checksum(h, 0x1FC, cs, csi);
+            put16(h + 0x1FC, cs);
+            put16(h + 0x1FE, csi);
+            dirty_ = true;
+            flush();
+        }
     }
-    if (cs == 0xFFFF) cs = 0;
-    if (csi == 0xFFFF) csi = 0;
 }
 
 static void put64(uint8_t* p, uint64_t v) { for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (56 - 8 * i)); }
@@ -87,7 +112,7 @@ void MemCard::format() {
     memset(h, 0, 0x26);
     put16(h + 0x20, 0);                      // device ID
     put16(h + 0x22, (uint16_t)size_mbit_);   // size in Mbit
-    put16(h + 0x24, 0);                      // encoding: ANSI
+    put16(h + 0x24, kEncoding);
     write_serial(h);                         // also writes the checksum
     // Blocks 1-2: directory (127 empty entries)
     for (int k = 0; k < 2; k++) {

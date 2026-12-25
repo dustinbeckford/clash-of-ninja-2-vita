@@ -6,12 +6,14 @@ This pass rewrites each function to work on locals: loaded where they are needed
 back where something else can see them (a call, an interrupt poll, a return). The result is
 meant to be exact: guest RAM matches the plain translation's at every frame.
 
-    python optimize_gen.py <gen dir> <output dir>
+    python optimize_gen.py <game> <gen dir> <output dir> [<order file>]
 """
 import pathlib
 import re
 import shutil
 import sys
+
+from games import GAMES, fn as at_name
 
 REG = re.compile(r'c->(?:r\[(\d+)\]|f\[(\d+)\]|ps1\[(\d+)\]|cr\[(\d+)\]|(ctr)\b)')
 FUNC = re.compile(r'^void (fn_[0-9A-F]{8})\(CPU\* c\) \{$')
@@ -109,7 +111,7 @@ def psq(kind):
                     f'else {{ psq_load_quantised(@C, ea_, {r}, {w}, {q}); @FILL<{r}> }} }}')
         fast = f'STF32(ea_, c->f[{r}].d);' + ('' if w else f' STF32(ea_ + 4, c->ps1[{r}]);')
         return (f'{{ const uint32_t ea_ = {ea}; if (LIKELY((c->gqr[{q}] & 7) < 4)) {{ {fast} }} '
-                f'else {{ @SPILL<{r}> psq_store_quantised(@C, ea_, {r}, {w}, {q}); }} }}')
+                f'else {{ @SPILL{w}<{r}> psq_store_quantised(@C, ea_, {r}, {w}, {q}); }} }}')   # one single: the second half is not stored, and may not even be loaded
     return fn
 
 
@@ -169,9 +171,14 @@ def based(s, stepped=frozenset()):
         pos = m.start() + len(kind) + 1
 
 
-FIGHT_LOOPS = {'fn_8006A310', 'fn_8006A4EC', 'fn_8006A6D0'}
-REVERB = {'fn_8014AE60': 'native_reverb', 'fn_8014ACD0': 'native_cross', 'fn_8014B44C': 'native_echo'}   # gcn-recomp/runtime/reverb_native.cpp; built on every machine
-NATIVE = {'fn_800FBBE8': 'native_mtx_concat(c); return;', 'fn_800FBDFC': 'native_mtx_inv_xpose(c); return;'}
+G = GAMES[sys.argv[1]]
+FIGHT_LOOPS = {at_name(a) for a in G.get('loops', ())}
+READINGS = at_name(G['readings']) if 'readings' in G else 'fn_none'
+REVERB = {at_name(G[k]): 'native_' + k for k in ('reverb', 'cross', 'echo', 'axfx', 'thp', 'shadow', 'outline') if k in G}   # gcn-recomp/runtime/reverb_native.cpp, wii/axfx_native.cpp, wii/thp_native.cpp, quality.cpp; built on every machine
+SWITCH = {'native_axfx': 'g_axfx_native', 'native_thp': 'g_thp_native', 'native_shadow': 'g_less_shadow', 'native_outline': 'g_less_outline'}   # else g_reverb_native
+NATIVE = {at_name(G[k]): f'native_mtx_{k}(c); return;' for k in ('concat', 'inv_xpose') if k in G}
+# A game that leaves functions by the back door (longjmp-like): the test after each call (recomp/escapes.txt). The struct is current there.
+ESCAPE = re.compile(r'if \(c->lr != (0x[0-9A-F]+u) && c->ctr != \1\) RET\(\);')
 
 
 class Line:
@@ -187,6 +194,7 @@ def analyse(raw):
     if m:
         L.label, body = m[1], m[2]
     s = re.sub(r'/\*.*?\*/', '', body).strip()
+    s = ESCAPE.sub(r'@ESC<\1>', s)
     s = replace_call(s, 'WATCH_LOAD', lambda a: '')
     s = replace_call(s, 'WATCH_STORE', lambda a: '')
     s = re.sub(r'\bENTER\([^)]*\);', '', s)
@@ -208,7 +216,7 @@ def analyse(raw):
     rest = CALL.sub('', s)
     L.opaque = bool(re.search(r'\(c\b(?!->)|, c\b(?!->)|\bG?SET_CR\(|\bGET_CR\(|&c->|c->(r|f|ps1|cr)\[(?!\d+\])', rest))
     # A return or a poll is fine: the whole line works on the struct, which is current by then.
-    if L.opaque and (L.calls or 'goto' in s or '@' in s):
+    if L.opaque and (L.calls or 'goto' in s or '@' in s.replace('@ESC', '')):
         raise ValueError('cannot place: ' + raw)
     polls = 'IRQ_CHECK()' in s or 'IDLE_CHECK()' in s
     L.barrier = bool(L.calls) or polls or 'RET();' in s
@@ -301,7 +309,7 @@ def optimise(name, body, mods):
                 lines[p].lout |= v
                 work.append(p)
 
-    stepped = {f'r{x}_' for L in lines for x in re.findall(r'c->r\[(\d+)\] = ea;', L.text)} - set(STACK)   # every function steps r1, and it is never near an edge
+    stepped = {f'r{x}_' for L in lines for x in re.findall(r'c->r\[(\d+)\] = ea;', L.text)} - set(STACK)
     used = set()
     out = []
     for L in lines:
@@ -325,7 +333,8 @@ def optimise(name, body, mods):
         s = s.replace('IDLE_CHECK();', f'{{ {spill(dirty)}idle_hint(@C); }}')
         s = s.replace('RET();', f'{{ {spill(dirty)}@RETURN }}')
         s = re.sub(r'@FILL<(\d+)>', lambda m: fill({'f' + m[1], 'p' + m[1]}), s)
-        s = re.sub(r'@SPILL<(\d+)>', lambda m: spill({'f' + m[1], 'p' + m[1]}), s)
+        s = re.sub(r'@SPILL([01])<(\d+)>', lambda m: spill({'f' + m[2]} if m[1] == '1' else {'f' + m[2], 'p' + m[2]}), s)
+        s = re.sub(r'@ESC<(\w+)>', r'if (UNLIKELY(c->lr != \1 && c->ctr != \1)) return;', s)
         s = s.replace('@RETURN', 'return;').replace('@C', 'c')
         out.append(f'{pre}\t{s}' if s else f'{pre}\t;')
     entry = live_in(lines[0]) if lines else set()
@@ -335,8 +344,71 @@ def optimise(name, body, mods):
     return decl + out
 
 
+IDLE = re.compile(r'^\t(?:/\*.*?\*/ )?(?:;|hle_dcbi\(c, c->r\[\d+\]\);)$')
+STEP = re.compile(r'^\t(?:/\*.*?\*/ )?c->r\[(\d+)\] = c->r\[\1\] \+ (\(uint32_t\)-?\d+);$')
+TURN = re.compile(r'^\t(?:/\*.*?\*/ )?c->ctr--; if \(\(c->ctr != 0\)\) \{ IRQ_CHECK\(\); goto (L_\w+); \}$')
+
+
+def fold_loops(body):
+    """Loops over the lines of the data cache (DCInvalidateRange, DCFlushRange and their kind): there is no such cache here,
+    and all a turn does is step an address. All turns but the last become one step, unless a poll is due before the last:
+    then the loop runs as it is, so an interrupt comes at the same moment as in the plain translation."""
+    out, i = [], 0
+    while i < len(body):
+        out.append(body[i])
+        i += 1
+        if not re.match(r'^L_\w+:$', out[-1]):
+            continue
+        j = i
+        while j < len(body) and j < i + 4 and (IDLE.match(body[j]) or STEP.match(body[j])):
+            j += 1
+        t = TURN.match(body[j]) if j < len(body) else None
+        steps = [STEP.match(x) for x in body[i:j] if STEP.match(x)]
+        if t and t[1] + ':' == out[-1] and len(steps) == 1 and j - i > 1:
+            r, k = steps[0].groups()
+            out[-1:-1] = [f'\tif (g_vclock.count < g_vclock.limit && c->ctr - 1u < g_vclock.limit - g_vclock.count) {{ g_vclock.count += c->ctr - 1u; c->r[{r}] = c->r[{r}] + (c->ctr - 1u) * {k}; c->ctr = 1u; }}']
+    return out
+
+
+SAVE = re.compile(r'^ST32\(\(c->r\[11\] \+ \(uint32_t\)-(\d+)\), c->r\[(\d+)\]\);$')
+LOAD = re.compile(r'^c->r\[(\d+)\] = LD32\(\(c->r\[11\] \+ \(uint32_t\)-(\d+)\)\);$')
+
+
+def helpers(funcs):
+    """_savegpr_n and _restgpr_n: a function for each register from r14 on, which stores or loads it and goes on into the next.
+    A game compiled for size calls them in nearly every function. Returns the body to use instead, by name."""
+    def text(x):
+        x = replace_call(replace_call(re.sub(r'/\*.*?\*/', '', x), 'WATCH_LOAD', lambda a: ''), 'WATCH_STORE', lambda a: '')
+        return re.sub(r'\bENTER\([^)]*\);', '', x).strip(' \t;') + ';'
+    def one(name, kind, n):
+        for x in filter(lambda t: t != ';', map(text, funcs[name])):
+            m = (SAVE if kind == 'save' else LOAD).match(x)
+            if m:
+                off, r = (int(m[1]), int(m[2])) if kind == 'save' else (int(m[2]), int(m[1]))
+                if r != n or off != 4 * (32 - n):
+                    return None
+                n += 1
+            elif x == 'RET();':
+                return n
+            else:
+                t = re.match(r'^(fn_\w+)\(c\); RET\(\);$', x)
+                return one(t[1], kind, n) if t and t[1] in funcs else None
+        return None
+    out = {}
+    for name, body in funcs.items():
+        if len(body) > 24:
+            continue
+        first = next((x for x in map(text, body) if x != ';'), '')
+        for kind, m in (('save', SAVE.match(first)), ('load', LOAD.match(first))):
+            if m:
+                n = int(m[2] if kind == 'save' else m[1])
+                if n >= 14 and one(name, kind, n) == 32:
+                    out[name] = f'\tgcn_{kind}_gprs(c, {n});'
+    return out
+
+
 def main():
-    src, dst = map(pathlib.Path, sys.argv[1:3])
+    src, dst = map(pathlib.Path, sys.argv[2:4])
     dst.mkdir(parents=True, exist_ok=True)
     files = sorted(src.glob('recomp_[0-9]*.c'))
     funcs, parts = {}, {}
@@ -348,7 +420,7 @@ def main():
                 cur = [m[1], line, []]
             elif cur is not None:
                 if line == '}':
-                    funcs[cur[0]] = cur[2]
+                    cur[2] = funcs[cur[0]] = fold_loops(cur[2])
                     items.append(tuple(cur))
                     cur = None
                 else:
@@ -362,7 +434,7 @@ def main():
     own, calls, plain = {}, {}, set()
     for name, body in funcs.items():
         text = '\n'.join(body)
-        if 'GCN_SETJMP' in text or '/* ' not in text or re.search(r'\bREL_|\bhle_[A-Z]|\borig_', text):
+        if 'GCN_SETJMP' in text or '/* ' not in text or re.search(r'\bREL_|\bhle_[A-Z]|\borig_|\bgnt3_\w+\(', text):
             plain.add(name)
             own[name], calls[name] = ALL, set()
             continue
@@ -384,8 +456,9 @@ def main():
                     mods[k] |= mods[c]
                     changed = True
 
+    short = helpers(funcs)
     # Where each function a fight runs should lie (order_gen.py).
-    f = pathlib.Path('game/order.txt')
+    f = pathlib.Path(sys.argv[4] if len(sys.argv) > 4 else 'none')
     order = {n: i for i, n in enumerate(f.read_text().split())} if f.exists() else {}
     done = 0
     for name, items in parts.items():
@@ -404,12 +477,15 @@ def main():
             fn, head, body = it
             out.append(f'GCN_AT("{order[fn]:04d}") {head}' if fn in order else head)
             if fn in FIGHT_LOOPS:   # GCN_MAX_CATCHUP: see catchup_limit in reverb_native.cpp
-                body = [x for l in body for x in ((l, '\tc->r[3] = catchup_limit(c->r[3]);') if re.search(r'\bfn_8016702C\(c\);', l) else (l,))]
-            if fn in plain:
+                body = [x for l in body for x in ((l, '\tc->r[3] = catchup_limit(c->r[3]);') if (READINGS + '(c);') in l else (l,))]
+            if fn in short:
+                out.append(short[fn])
+            elif fn in plain:
                 out += body
             else:
                 if fn in REVERB:
-                    out.append(f'\textern int g_reverb_native, {REVERB[fn]}(CPU*); if (g_reverb_native && {REVERB[fn]}(c)) return;')
+                    sw = SWITCH.get(REVERB[fn], 'g_reverb_native')
+                    out.append(f'\textern int {sw}, {REVERB[fn]}(CPU*); if ({sw} && {REVERB[fn]}(c)) return;')
                 if fn in NATIVE:
                     out += ['#ifdef GCN_NATIVE_MTX', '\t' + NATIVE[fn], '#endif']
                 out += optimise(fn, body, mods)
@@ -422,7 +498,7 @@ def main():
     for f in src.iterdir():
         if f.is_file() and f.name not in parts:
             shutil.copy2(f, dst / f.name)
-    print(f'{done} functions rewritten, {len(plain)} left as they were')
+    print(f'{done} functions rewritten, {len(plain)} left as they were, {len(short)} register helpers')
 
 
 main()

@@ -737,7 +737,8 @@ std::string gen_pixel_shader(const ShaderKey& k) {
             break;
         }
     }
-    s += "  ivec4 outc = prev & 255;\n";
+    // The pixel is what the last stage made, whichever register it was told to put it in.
+    W("  ivec4 outc = ivec4(%s.rgb, %s.a) & 255;\n", kDest[(k.cenv[nstages - 1] >> 22) & 3], kDest[(k.aenv[nstages - 1] >> 22) & 3]);
 
     // alpha test
     {

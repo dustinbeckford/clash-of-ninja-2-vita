@@ -1,7 +1,0 @@
-# The port's own lines for the recompiler's patches.txt; build.py appends them to a copy of
-# the tables from your recomp folder.
-#
-# __AI_SRC_INIT times two ticks of the audio sample counter and retries until the gap is a
-# few microseconds. A recompiled CPU polls far slower than that on a Vita, so it retried
-# forever. Take its first result, "calibrated, short wait", as a fast console does.
-801053D0  c->cr[0] = (uint8_t)(4 | c->xer_so);

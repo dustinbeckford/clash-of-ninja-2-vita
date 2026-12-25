@@ -1,5 +1,8 @@
 // External Interface: IPL device (SRAM / RTC / UART / ROM font), and the memory card in
 // slot A.
+#if __has_include("game.h")
+#include "game.h"
+#endif
 #include "../runtime.h"
 #include "../platform.h"
 #include "../ipl_font.h"
@@ -19,7 +22,11 @@ static ExiChannel g_exi[3];
 // Where the ROM keeps the Windows-1252 font the SDK's system text is read from, and the
 // font itself: built from scratch (ipl_font.h), or the blob GCN_IPL_FONT names, which is
 // what an IPL dump holds there and what Dolphin's bundled replacement fonts are.
+#ifdef GAME_JAPANESE         // game.h: the disc is for Japanese consoles
+static constexpr uint32_t kRomFontBase = 0x1AFF00;
+#else
 static constexpr uint32_t kRomFontBase = 0x1FCF00;
+#endif
 
 static const std::vector<uint8_t>& ipl_rom_font() {
     static const std::vector<uint8_t> font = [] {
@@ -41,7 +48,14 @@ static const std::vector<uint8_t>& ipl_rom_font() {
                 LOG(LOG_EXI, "IPL font: cannot read %s", p);
             }
         }
+#ifdef GAME_JAPANESE
+        static const uint8_t ja[] = {
+#include "../ipl_font_ja.inc"
+        };
+        return std::vector<uint8_t>(ja, ja + sizeof ja);
+#else
         return ipl_font_western();
+#endif
     }();
     return font;
 }

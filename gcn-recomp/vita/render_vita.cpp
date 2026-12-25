@@ -4,7 +4,9 @@
 // Known gaps, each logged once when a game reaches it: copies of the depth buffer, Z
 // textures, Z freeze, logic ops, a constant destination alpha under a blend that reads the
 // source's, and writing copies back to RAM.
+#include "game.h"
 #include "render_vita.h"
+#include "settings.h"
 #include <atomic>
 #include <arm_neon.h>
 void vita_diag_lines(char out[4][64], uint32_t frames, double secs);   // diag_vita.cpp
@@ -60,7 +62,7 @@ static void compiler_message(const char* msg, shark_log_level level, int line) {
 struct PackHead { uint32_t magic, type; uint64_t src; uint32_t src_len, len; uint64_t sum; };
 static constexpr uint32_t PACK_MAGIC = 0x31534E43;   // "CNS1"; new number when vitaGL is changed
 static constexpr uint32_t PACK_MAX = 256 * 1024;
-static const char* PACK_PATH = "ux0:data/clashofninja2/shaders/programs.bin";
+static const char* PACK_PATH = GAME_DATA "/shaders/programs.bin";
 struct Packed { uint32_t src_len; std::vector<uint8_t> bin; };
 static std::unordered_map<uint64_t, Packed> g_pack;
 static bool g_pack_on;
@@ -450,7 +452,10 @@ static bool apply_state(const PixelState& st, int prim) {
     for (int c = 0; c < 4; c++) {
         row[c] = ax * P[3][c] + sx * P[0][c];
         row[4 + c] = -(ay * P[3][c] + sy * P[1][c]);
-        row[8 + c] = az * P[3][c] + sz * P[2][c];
+        // Two parts in a million inside the depth range. The Vita cuts off what lies outside it (the PC
+        // version clamps instead), and flat pictures are often drawn exactly on the near plane: rounding
+        // put those just in front of it, and the Wii games' menus and films were black.
+        row[8 + c] = (az * P[3][c] + sz * P[2][c]) * 0.999998f;
         row[12 + c] = P[3][c];
     }
     glUniform4fv(pr.row, 4, row);
@@ -528,7 +533,9 @@ static bool apply_state(const PixelState& st, int prim) {
     } else if (bm & 1) {
         glEnable(GL_BLEND);
         glBlendEquation(GL_FUNC_ADD);
-        glBlendFunc(src[(bm >> 8) & 7], dst[(bm >> 5) & 7]);
+        // An EFB format without alpha: destination alpha reads as one.
+        const auto f = [&](GLenum g) { return (bp[0x43] & 7) == 1 ? g : g == GL_DST_ALPHA ? (GLenum)GL_ONE : g == GL_ONE_MINUS_DST_ALPHA ? (GLenum)GL_ZERO : g; };
+        glBlendFunc(f(src[(bm >> 8) & 7]), f(dst[(bm >> 5) & 7]));
     } else {
         glDisable(GL_BLEND);
         if ((bm >> 1) & 1 && (bm >> 12) != 3) once(2, "a logic op");
@@ -626,6 +633,67 @@ static void do_efb_copy(const EfbCopyCmd& c) {
     }
 }
 
+// GCN_SHOTS=<n> (env.txt): every n-th picture as a file, shots/<frame>.ppm at half size (GCN_SHOTS_FULL=1: whole); for unattended tests.
+static void save_shot() {
+    static const uint32_t every = getenv("GCN_SHOTS") ? (uint32_t)atoi(getenv("GCN_SHOTS")) : 0;
+    static const int step = getenv("GCN_SHOTS_FULL") ? 1 : 2;
+    static uint32_t frame;
+    if (!every || ++frame % every) return;
+    static std::vector<uint8_t> px(SCREEN_W * SCREEN_H * 4), out;
+    glReadPixels(0, 0, SCREEN_W, SCREEN_H, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    out.clear();
+    for (int y = SCREEN_H - 1; y >= step - 1; y -= step)
+        for (int x = 0; x < SCREEN_W; x += step) out.insert(out.end(), &px[(y * SCREEN_W + x) * 4], &px[(y * SCREEN_W + x) * 4] + 3);
+    char name[96];
+    snprintf(name, sizeof name, GAME_DATA "/shots/%06u.ppm", frame);
+    if (FILE* f = fopen(name, "wb")) {
+        fprintf(f, "P6\n%d %d\n255\n", SCREEN_W / step, SCREEN_H / step);
+        fwrite(out.data(), 1, out.size(), f);
+        fclose(f);
+    }
+}
+
+#ifdef GCN_WII
+static bool g_fill = true;         // a Wii set to 16:9 squeezes a wide picture into its frame
+#else
+static bool g_fill = false;        // a 4:3 picture, the height of the screen
+#endif
+static bool g_sharp = false;
+void render_vita_set_picture(bool fill, bool sharp) { g_fill = fill; g_sharp = sharp; }
+
+void render_vita_overlay(const uint32_t* px, bool changed) {
+    static GLuint tex, prog;
+    static GLint rect_at;
+    if (!prog) {
+        prog = link(compile(GL_VERTEX_SHADER, kQuadVS), compile(GL_FRAGMENT_SHADER,
+                    "float4 main(float2 v_uv : TEXCOORD0, uniform sampler2D u_src) : COLOR { return tex2D(u_src, v_uv); }\n"), 0);
+        rect_at = glGetUniformLocation(prog, "u_rect");
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, SCREEN_W, SCREEN_H, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        for (const GLenum e : {GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER}) glTexParameteri(GL_TEXTURE_2D, e, GL_LINEAR);
+        for (const GLenum e : {GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T}) glTexParameteri(GL_TEXTURE_2D, e, GL_CLAMP_TO_EDGE);
+        changed = false;
+    }
+    plain_state();
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, SCREEN_W, SCREEN_H);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    if (changed) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SCREEN_W, SCREEN_H, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    glBindSampler(0, 0);
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glUseProgram(prog);
+    const float r[4] = {0.0f, 1.0f, 1.0f, 0.0f};
+    glUniform4fv(rect_at, 1, r);
+    draw_quad();
+    glDisable(GL_BLEND);
+    g_bound_valid = false;
+    save_shot();
+}
+
 static void present(const EfbCopyCmd& c) {
     g_present_count++;
     plain_state();
@@ -633,16 +701,23 @@ static void present(const EfbCopyCmd& c) {
     glViewport(0, 0, SCREEN_W, SCREEN_H);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
-    const int w = SCREEN_H * 4 / 3;   // a 4:3 picture, the height of the screen
+    const int w = g_fill ? SCREEN_W : SCREEN_H * 4 / 3;
     glViewport((SCREEN_W - w) / 2, 0, w, SCREEN_H);
     glUseProgram(g_blit_prog);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, g_efb_color);
-    glBindSampler(0, 0);
+    static GLuint sharp;
+    if (g_sharp && !sharp) {
+        glGenSamplers(1, &sharp);
+        for (const GLenum e : {GL_TEXTURE_MIN_FILTER, GL_TEXTURE_MAG_FILTER}) glSamplerParameteri(sharp, e, GL_NEAREST);
+        for (const GLenum e : {GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T}) glSamplerParameteri(sharp, e, GL_CLAMP_TO_EDGE);
+    }
+    glBindSampler(0, g_sharp ? sharp : 0);
     float r[4];
     source_rect(c, false, r);
     glUniform4fv(g_blit_rect, 1, r);
     draw_quad();
+    if (!settings::is_open()) save_shot();   // else with the page on it
     g_bound_valid = false;
     glBindFramebuffer(GL_FRAMEBUFFER, g_efb_fbo);
     glViewport(0, 0, EFB_W, EFB_H);

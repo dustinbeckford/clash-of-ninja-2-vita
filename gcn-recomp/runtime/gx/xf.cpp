@@ -934,7 +934,7 @@ static void resolve_texture(PixelState& st, int map) {
     uint32_t base = map < 4 ? 0x80 + map : 0xA0 + (map - 4);
     uint32_t mode0 = bp[base], mode1 = bp[base + 4], img0 = bp[base + 8], img3 = bp[base + 0x14], tlut = bp[base + 0x18];
     TexParams p{};
-    p.addr = (img3 & 0x1FFFFF) << 5;
+    p.addr = (img3 & BP_ADDR_MASK) << 5;
     p.width = (img0 & 0x3FF) + 1;
     p.height = ((img0 >> 10) & 0x3FF) + 1;
     p.fmt = (img0 >> 20) & 0xF;
@@ -1665,7 +1665,7 @@ static void draw_impl(const DrawCall& dc) {
         static uint32_t n;
         fprintf(stderr, "[vtx] %u prim=%02X vat=%u count=%u pnmtx=%u pos(desc=%u fmt=%u cnt=%u scale=%g) nrm(desc=%u) tex0(desc=%u) base0=%08X stride0=%u tex0addr=%08X\n",
                 n++, dc.prim, dc.vat, dc.count, L.pnmtx, L.pos_desc, L.pos_fmt, L.pos_cnt, L.pos_scale, L.nrm_desc,
-                L.tex_desc[0], g_state.cp[0xA0], g_state.cp[0xB0], (g_state.bp[0x94] & 0x1FFFFF) << 5);
+                L.tex_desc[0], g_state.cp[0xA0], g_state.cp[0xB0], (g_state.bp[0x94] & BP_ADDR_MASK) << 5);
         {
             // The first bytes of the position array, so a vertex buffer full of nonsense
             // can be told from an index pointing at the wrong one.
@@ -1939,7 +1939,7 @@ void renderer_bp_write(uint32_t reg, uint32_t v) {
         return;
     }
     if (reg == 0x65) {  // load TLUT
-        uint32_t src = (g_state.bp[0x64] & 0x1FFFFF) << 5;
+        uint32_t src = (g_state.bp[0x64] & BP_ADDR_MASK) << 5;
         uint32_t tmem = (v & 0x3FF) << 9;
         uint32_t count = ((v >> 10) & 0x7FF) * 16 * 2;
         tlut_load(src, tmem, count);
@@ -2054,8 +2054,8 @@ void copy_writebacks_land(uint32_t frames) {
                 continue;
             }
         }
-        const uint32_t phys = w.dest & 0x01FFFFFF;
-        const bool land = !w.bytes.empty() && phys + w.bytes.size() <= RAM_SIZE && g_copy_writeback &&
+        const uint32_t phys = w.dest & DMA_MASK;
+        const bool land = !w.bytes.empty() && w.bytes.size() <= phys_room(phys) && g_copy_writeback &&
                           g_copy_writeback(w.dest, w.w, w.h, w.format, false);
         if (land) {
             memcpy(phys_ptr(w.dest), w.bytes.data(), w.bytes.size());
@@ -2164,7 +2164,7 @@ void renderer_efb_copy(uint32_t dest_addr, bool /*unused*/) {
             for (int m = 0; m < 8; m++)
                 if (ps.tex_id[m]) fprintf(stderr, "      map%d id=%u img0=%06X img3=%06X\n", m, ps.tex_id[m], ps.bp[(m < 4 ? 0x88 + m : 0xA8 + m - 4)], ps.bp[(m < 4 ? 0x94 + m : 0xB4 + m - 4)]);
             for (int m = 0; m < 3; m++) {
-                uint32_t a = (ps.bp[0x94 + m] & 0x1FFFFF) << 5;
+                uint32_t a = (ps.bp[0x94 + m] & BP_ADDR_MASK) << 5;
                 const uint8_t* q = phys_ptr(a);
                 uint64_t sum = 0; uint32_t mn = 255, mx = 0;
                 for (int i = 0; i < 64000; i++) { sum += q[i]; mn = std::min<uint32_t>(mn, q[i]); mx = std::max<uint32_t>(mx, q[i]); }

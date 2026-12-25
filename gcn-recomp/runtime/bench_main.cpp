@@ -125,6 +125,8 @@ int main(int argc, char** argv) {
     // The benchmark measures the host, so the guest runs flat out: virtual time is never
     // held back to real time here (GCN_TIMESCALE still sets a pace if one is wanted).
     if (!getenv("GCN_TIMESCALE")) clock_set_scale(0);
+    // GCN_RTC=<seconds since 1970>: a fixed calendar, which games seed their random numbers from.
+    if (const char* e = getenv("GCN_RTC")) rtc_set_base((time_t)atoll(e));
     input_script_init();
     // GCN_REPLAY=<dir> plays an input log back, as --replay does on the desktop: the way to
     // drive a run on a device through a recorded route, exactly, under the virtual clock.

@@ -74,7 +74,16 @@ void plat_watchdog(int seconds, int exit_code) {
 }
 
 void plat_exit_now(int code) { _exit(code); }
-void plat_relaunch(char** argv) { fflush(nullptr); _execv(argv[0], argv); }
+void plat_relaunch(char** argv) {
+    fflush(nullptr);
+    // _execv joins the arguments with spaces and quotes none of them.
+    std::vector<std::string> quoted;
+    for (char** a = argv; *a; a++) quoted.push_back('"' + std::string(*a) + '"');
+    std::vector<const char*> v;
+    for (const std::string& s : quoted) v.push_back(s.c_str());
+    v.push_back(nullptr);
+    _execv(argv[0], v.data());
+}
 
 static void (*g_on_interrupt)();
 static void (*g_on_fault)(const void*, int);

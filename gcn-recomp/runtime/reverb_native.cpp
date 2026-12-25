@@ -1,9 +1,17 @@
-// The game's reverb (fn_8014AE60: one channel, 160 samples, called for each channel every
+// The game's reverb (GAME_REVERB: one channel, 160 samples, called for each channel every
 // 5 ms), the most expensive single function of a fight. The original goes sample by sample
 // through three combs, two all-passes, a low-pass and a third all-pass; here each stage does
 // the whole block, four samples at a time. Single precision throughout: the console rounds a
 // multiply-add once and this twice, so a sample may differ in its last bit.
 // GCN_REVERB_OLD=1 leaves the game's own code in; GCN_REVERB_CHECK=1 runs both and compares.
+#include "game.h"
+// game.h names the functions of the game that these stand in for. A game without one of them has nothing to compare with.
+#ifdef GAME_ECHO
+#define ECHO_OF_THE_GAME GAME_ECHO
+extern "C" void GAME_ECHO(struct CPU* c);
+#else
+#define ECHO_OF_THE_GAME [](struct CPU*) {}
+#endif
 #include "runtime.h"
 #include <cmath>
 #include <cstdio>
@@ -13,7 +21,10 @@
 #include <arm_neon.h>
 #endif
 
-extern "C" void fn_8014AE60(CPU* c);
+#ifndef GAME_REVERB_SCALE
+#define GAME_REVERB_SCALE (GAME_REVERB_K + 4)
+#endif
+extern "C" void GAME_REVERB(CPU* c);
 extern "C" int g_reverb_native;
 int g_reverb_native = 1;
 
@@ -144,7 +155,7 @@ bool reverb(CPU* c) {
         if (pre < 112 || pre > 0x10000 || ppos == pbase + 440 || !in_ram(pbase, (uint32_t)pre * 4) || (ppos & 3) || ppos < pbase || ppos >= pbase + (uint32_t)(pre - 1) * 4) return false;
     }
     const float g = bef(p + 360), damp = bef(p + 416);
-    const float unit = bef(HOST(0x801FC398u)), scale = bef(HOST(0x801FC39Cu));
+    const float unit = bef(HOST(GAME_REVERB_K)), scale = bef(HOST(GAME_REVERB_SCALE));
     const float wet = bef(p + 412) * unit, dry = unit - wet;
 
     alignas(16) float in[N], delayed[N], x[N];
@@ -212,7 +223,7 @@ void check(CPU* c) {
         memcpy(p, state0, 456); memcpy(s, in0, N * 4);
         if (pre && pre <= 0x10000) memcpy(HOST_W(pbase), pred, pre * 4);
     }
-    g_reverb_native = 0; fn_8014AE60(c); g_reverb_native = 2;
+    g_reverb_native = 0; GAME_REVERB(c); g_reverb_native = 2;
     blocks++;
     if (ok) {
         for (int i = 0; i < N; i++) {
@@ -250,11 +261,12 @@ void turns(CPU* c, uint32_t n) {   // the original's loop counts these toward th
     if (g_vclock.count >= g_vclock.limit) irq_poll(c);
 }
 
-// fn_8014ACD0: each side of the reverb gets some of the other. f1 and f2 are the shares.
+#ifdef GAME_CROSS
+// GAME_CROSS: each side of the reverb gets some of the other. f1 and f2 are the shares.
 bool cross(CPU* c) {
     if (!in_ram(c->r[3], N * 4) || !in_ram(c->r[4], N * 4) || (c->fpscr & 3)) return false;
     uint8_t *l = HOST_W(c->r[3]), *r = HOST_W(c->r[4]);
-    const float a = (float)c->f[2].d, b = (float)c->f[1].d, k = bef(HOST(0x801FC398u));
+    const float a = (float)c->f[2].d, b = (float)c->f[1].d, k = bef(HOST(GAME_REVERB_K));
     const float a2 = b * k, b2 = a * k;
 #ifdef __ARM_NEON
     const V av = dup(a), bv = dup(b), a2v = dup(a2), b2v = dup(b2);
@@ -277,8 +289,9 @@ bool cross(CPU* c) {
 #endif
     return true;
 }
+#endif
 
-// fn_8014B44C: an echo of each of three channels. All integers, so exactly the game's.
+// GAME_ECHO: an echo of each of three channels. All integers, so exactly the game's.
 bool echo(CPU* c) {
     if (c->r[3] & 0xFF) return false;
     const uint32_t chans = c->r[4], st_a = c->r[5];
@@ -329,8 +342,9 @@ template <size_t R> void check_against(CPU* c, const char* name, bool (*ours)(CP
 }
 }  // namespace
 
-extern "C" void fn_8014ACD0(CPU* c);
-extern "C" void fn_8014B44C(CPU* c);
+#ifdef GAME_CROSS
+extern "C" void GAME_CROSS(CPU* c);
+#endif
 
 extern "C" int native_reverb(CPU* c) {
     if (!mode()) { g_reverb_native = 0; return 0; }
@@ -339,17 +353,19 @@ extern "C" int native_reverb(CPU* c) {
     turns(c, N - 1);
     return 1;
 }
+#ifdef GAME_CROSS
 extern "C" int native_cross(CPU* c) {
     if (!mode()) { g_reverb_native = 0; return 0; }
     if (mode() == 2) {
         static uint32_t n; const uint32_t at[] = {c->r[3], c->r[4]};
-        check_against(c, "cross", cross, fn_8014ACD0, at, 640, &n);
+        check_against(c, "cross", cross, GAME_CROSS, at, 640, &n);
         return 1;
     }
     if (!cross(c)) return 0;
     turns(c, N / 2 - 1);
     return 1;
 }
+#endif
 extern "C" int native_echo(CPU* c) {
     if (!mode()) { g_reverb_native = 0; return 0; }
     if (mode() == 2) {
@@ -365,7 +381,7 @@ extern "C" int native_echo(CPU* c) {
             const bool ok = echo(x);
             for (int k = 0; k < 3; k++) { ours[k] = LD32(x->r[5] + 12 + k * 4); ST32(x->r[5] + 12 + k * 4, was[k]); }
             return ok;
-        }, fn_8014B44C, at, 640, &n);
+        }, ECHO_OF_THE_GAME, at, 640, &n);
         for (int k = 0; k < 3; k++) if (ours[k] != LD32(pos + k * 4) && !(pos_bad++ % 1000)) fprintf(stderr, "[echo] position %d: %u, the game's %u\n", k, ours[k], LD32(pos + k * 4));
         return 1;
     }

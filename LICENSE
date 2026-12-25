@@ -1,6 +1,6 @@
 MIT License
 
-Copyright (c) 2026 dustinbeckford
+Copyright (c) 2026 Jack Musajo
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -22,7 +22,9 @@ SOFTWARE.
 
 ---
 
-This licence covers the PS Vita port: `gcn-recomp/vita/`, `gcn-recomp/runtime/gx/xf_batch.inc`,
-this port's changes to the runtime, and the files at the top of this repository. It does not
-cover the game, no part of which is here, and it does not replace the licences of the code
-this is built on: see `THIRD-PARTY-NOTICES.md`.
+This licence covers the project's own work: `tools/`, `launcher/`,
+`naruto/CMakeLists.txt`, `naruto/recomp/`, `naruto/analysis/` and this repository's
+documentation. It does not cover the game, which is not distributed here in any form, and
+it does not replace the licences of the third-party components listed in
+`THIRD-PARTY-NOTICES.md` — in particular `naruto/gcn-recomp/`, which stays under its own
+MIT licence with Ethan Nicholas's copyright.

@@ -1,6 +1,7 @@
 // MMIO dispatch for 0xC8000000-0xCFFFFFFF (EFB + hardware registers) and the PI.
 #include "../runtime.h"
 #include "../platform.h"
+#include "../wii/wii.h"
 #include <algorithm>
 #include <atomic>
 
@@ -63,13 +64,13 @@ void pi_write32(uint32_t off, uint32_t v) {
         pi_update();
         break;
     case 0x04: g_pi_intmr = v; pi_update(); break;
-    case 0x0C: g_pi_fifo_base = v & 0x03FFFFE0; LOG(LOG_GX, "PI fifo base %08X", v); break;
+    case 0x0C: g_pi_fifo_base = v & PHYS_LINE; LOG(LOG_GX, "PI fifo base %08X", v); break;
     // Bit 26 is kept: GXRedirectWriteGatherPipe sets the end to 64 MB (0x04000000) so
     // that a stream into a game buffer never wraps, and masking it to 24 MB turned that
     // into an end of zero, which wrapped every line of the stream to base 0 instead of
     // the buffer. A game's CPU-skinned models arrived as whatever the buffer held.
-    case 0x10: g_pi_fifo_end = v & 0x07FFFFE0; break;
-    case 0x14: g_pi_fifo_wptr = v & 0x07FFFFE0; LOG(LOG_GX, "PI fifo wptr %08X", v); break;
+    case 0x10: g_pi_fifo_end = v & (PHYS_LINE | FIFO_WRAP); break;
+    case 0x14: g_pi_fifo_wptr = v & (PHYS_LINE | FIFO_WRAP); LOG(LOG_GX, "PI fifo wptr %08X", v); break;
     case 0x24: LOG(LOG_HW, "PI reset register write %08X", v); break;
     default: LOG(LOG_HW, "PI write %02X = %08X", off, v); break;
     }
@@ -82,12 +83,32 @@ static uint16_t g_mi_regs[0x80];
 // Dispatch
 // ---------------------------------------------------------------------------
 static inline bool is_efb(uint32_t a) { return (a & 0xFF000000u) == 0xC8000000u; }
+#ifdef GCN_WII
+// Hollywood's own registers (and their 0xCD8 mirror); 0xCD006000 up are the GameCube's.
+static inline bool is_hollywood(uint32_t a) { return (a & 0xFF7FF000u) == 0xCD000000u; }
+#else
+static inline bool is_hollywood(uint32_t) { return false; }
+uint32_t hollywood_read32(uint32_t) { return 0; }
+void hollywood_write32(uint32_t, uint32_t) {}
+#endif
+
+#ifdef GCN_SMALL_MEM
+// What the one test in recomp.h (0xC8000000 and up) sends here that is memory: the locked
+// cache and a Wii's second memory by its uncached address.
+static inline bool in_memory(uint32_t a) {
+#ifdef GCN_WII
+    if (a - 0xD0000000u < 0x04000000u) return true;
+#endif
+    return a >= 0xE0000000u;
+}
+#endif
 
 extern "C" uint32_t mmio_read32(uint32_t a) {
 #ifdef GCN_SMALL_MEM
-    if (a >= 0xE0000000u) { uint32_t v; memcpy(&v, HOST(a), 4); return GCN_BSWAP32(v); }
+    if (in_memory(a)) { uint32_t v; memcpy(&v, HOST(a), 4); return GCN_BSWAP32(v); }
 #endif
     if (is_efb(a)) return efb_peek(a);
+    if (is_hollywood(a)) return hollywood_read32(a & 0xFFF);
     uint32_t off = a & 0xFFFF;
     switch (off >> 12) {
     case 0x0: return ((uint32_t)cp_read16(off) << 16) | cp_read16(off + 2);
@@ -108,9 +129,10 @@ extern "C" uint32_t mmio_read32(uint32_t a) {
 
 extern "C" uint16_t mmio_read16(uint32_t a) {
 #ifdef GCN_SMALL_MEM
-    if (a >= 0xE0000000u) { uint16_t v; memcpy(&v, HOST(a), 2); return GCN_BSWAP16(v); }
+    if (in_memory(a)) { uint16_t v; memcpy(&v, HOST(a), 2); return GCN_BSWAP16(v); }
 #endif
     if (is_efb(a)) return (uint16_t)efb_peek(a);
+    if (is_hollywood(a)) return (uint16_t)(hollywood_read32(a & 0xFFC) >> ((a & 2) ? 0 : 16));
     uint32_t off = a & 0xFFFF;
     switch (off >> 12) {
     case 0x0: return cp_read16(off);
@@ -130,7 +152,7 @@ extern "C" uint16_t mmio_read16(uint32_t a) {
 
 extern "C" uint8_t mmio_read8(uint32_t a) {
 #ifdef GCN_SMALL_MEM
-    if (a >= 0xE0000000u) { return *HOST(a); }
+    if (in_memory(a)) { return *HOST(a); }
 #endif
     uint32_t v = mmio_read32(a & ~3u);
     return (uint8_t)(v >> (24 - 8 * (a & 3)));
@@ -138,9 +160,10 @@ extern "C" uint8_t mmio_read8(uint32_t a) {
 
 extern "C" void mmio_write32(uint32_t a, uint32_t v) {
 #ifdef GCN_SMALL_MEM
-    if (a >= 0xE0000000u) { uint32_t t = GCN_BSWAP32(v); memcpy(HOST(a), &t, 4); return; }
+    if (in_memory(a)) { uint32_t t = GCN_BSWAP32(v); memcpy(HOST(a), &t, 4); return; }
 #endif
     if (is_efb(a)) { efb_poke(a, v); return; }
+    if (is_hollywood(a)) { hollywood_write32(a & 0xFFF, v); return; }
     uint32_t off = a & 0xFFFF;
     switch (off >> 12) {
     case 0x0: cp_write16(off, v >> 16); cp_write16(off + 2, (uint16_t)v); return;
@@ -162,7 +185,7 @@ extern "C" void mmio_write32(uint32_t a, uint32_t v) {
 
 extern "C" void mmio_write16(uint32_t a, uint16_t v) {
 #ifdef GCN_SMALL_MEM
-    if (a >= 0xE0000000u) { uint16_t t = GCN_BSWAP16(v); memcpy(HOST(a), &t, 2); return; }
+    if (in_memory(a)) { uint16_t t = GCN_BSWAP16(v); memcpy(HOST(a), &t, 2); return; }
 #endif
     if (is_efb(a)) { efb_poke(a, v); return; }
     uint32_t off = a & 0xFFFF;
@@ -179,7 +202,7 @@ extern "C" void mmio_write16(uint32_t a, uint16_t v) {
 
 extern "C" void mmio_write8(uint32_t a, uint8_t v) {
 #ifdef GCN_SMALL_MEM
-    if (a >= 0xE0000000u) { *HOST(a) = v; return; }
+    if (in_memory(a)) { *HOST(a) = v; return; }
 #endif
     uint32_t off = a & 0xFFFF;
     if ((off >> 12) == 0x8) { gp_write8(v); return; }
@@ -190,8 +213,8 @@ extern "C" void mmio_write8(uint32_t a, uint8_t v) {
 // DMA bounds. See dma_fit() in runtime.h for why this exists.
 // ---------------------------------------------------------------------------
 uint32_t dma_fit(const char* engine, uint32_t pa, uint32_t len) {
-    const uint32_t addr = pa & 0x01FFFFFF;   // the address phys_ptr() will actually use
-    const uint32_t fit = addr >= RAM_SIZE ? 0u : std::min(len, RAM_SIZE - addr);
+    const uint32_t addr = pa & DMA_MASK;   // the address phys_ptr() will actually use
+    const uint32_t fit = std::min(len, phys_room(addr));
     if (fit == len) return fit;
     static int shown;
     char msg[160];
